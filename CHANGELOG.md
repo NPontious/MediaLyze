@@ -4,27 +4,45 @@ All notable changes to this project will be documented in this file.
 
 ## vUnreleased
 
+## v0.19.2
+
+This patch release expands video and subtitle recognition, improves metadata parsing, and resolves several dashboard, library, and file comparison issues.
+
+### ✨ Enhancements
+
+- Show compact dashboard and library summaries beside their headings, with explanatory tooltips.
+- Scan WebM videos and recognize external WebVTT subtitle sidecars, including compatibility checks ([#192](https://github.com/frederikemmer/MediaLyze/issues/192)).
+
 ### 🐛 Bug fixes
 
-- Collapse transcode validation by default, highlight the existing Transcoding navigation control after starting a job, and compare linked output versions below Preview with left/right version selectors, including separate Transcode_Output files.
+- Detect video bit depth from known pixel formats when ffprobe omits a valid sample-depth value ([#195](https://github.com/frederikemmer/MediaLyze/issues/195)).
+- Detect external subtitle language and region tokens together in either order ([#194](https://github.com/frederikemmer/MediaLyze/issues/194)).
+- Fix server response errors when serving non-JSON content.
+- Improve panel spacing and file comparison search-result alignment.
 
-- Release resource reservations for finished or startup-canceled transcodes immediately, preventing stale GPU reservations from leaving subsequent jobs queued after a development reload or process restart.
+## v0.19.1
 
-- Distinguish installed software codec support from unavailable hardware encoders, explain CPU-only AV1 support, and omit generated commands when encoder resolution fails instead of treating codec names as encoders.
+This patch release fixes the Windows desktop startup failure and improves reliability when scanning large libraries and transcoding. It also adds history filters, reduces history storage, and updates vulnerable dependencies.
 
-- Add compact action buttons, halve transcoding column-header height, provide a borderless filter reset in Active and History, and deletion of terminal transcoding runs from history while retaining source files, output files, and linked variants.
+### ✨ Enhancements
 
-- Select a jointly compatible, probed hardware device for all encoded video streams, honor NVIDIA NVENC preferences, and use current codec-pair benchmark measurements to refine automatic device selection. Validate explicit device choices against encoder probes.
+- Filter dashboard and library history by metric or date range, and improve responsiveness across statistics and large-library views.
+- Reduce file-history storage; follow the [offline downgrade instructions](docs/architecture.md) before downgrading to an older version.
+- Change stream-language metadata during copy-mode transcoding without re-encoding.
 
-- Keep transcoding progress, estimated speed and time remaining updating from video frame counts when FFmpeg reports unavailable output timestamps, and overlay progress metrics on the compact speed graph. Center the phase label on the thin progress bar with a white gap behind its text.
-- Translate inherited H.264/HEVC profile names such as `Main`, `High` and `Main 10` into encoder-compatible FFmpeg values, fixing VideoToolbox transcoding failures.
-- Move stream language-code formatting into compact Metadata settings rows in File Detail and transcoding presets, with one choice for video, audio and subtitles, Container default as the initial value, and automatic container-compatible fallback when applying presets.
-- Reduce scan memory usage by loading stored raw metadata only when needed and releasing persisted analysis payloads and stream data during scans. Bound ffprobe output and execution time so excessive output or stalled probes fail per file instead of exhausting backend memory or blocking scan workers ([#184](https://github.com/frederikemmer/MediaLyze/issues/184)).
-- Persist newly replaced streams and subtitle sidecars before capturing file history, avoiding false analysis failures from missing database IDs.
+### 🐛 Bug fixes
+
+- Fix the Windows startup failure by packaging the language registry required by the desktop backend.
+- Improve scan reliability for large libraries and inaccessible files ([#184](https://github.com/frederikemmer/MediaLyze/issues/184)).
+- Fix transcoding issues with codec/device selection and progress reporting, and preserve stream and subtitle updates in file history.
+
+### 🔒 Security
+
+- Update Electron, undici, brace-expansion, and fast-uri to patched versions.
 
 ## v0.19.0
 
->2026-09-29
+>2026-09-30
 
 This release brings ffmpeg transcoding to MediaLyze!
 
@@ -46,13 +64,13 @@ validated plans with stream controls, hardware capability tests, reusable preset
 - **Compact history retention tables** — tighten row spacing and shorten storage forecast headings.
 - **Hardware test progress** — scale live progress to codec work and benchmark frame volume so longer parallel tests keep moving the Test Hardware indicator proportionally.
 
-### 🔒 Security
-
-- Updated dependencies, including AnyIO 4.14.2 for security fixes, and strengthened desktop packaging safeguards.
-
 ### 🐛 Bug fixes
 
 - remove stale, unassigned default profiles copied across media types at startup, while preserving profiles assigned to libraries.
+
+### 🔒 Security
+
+- Updated dependencies, including AnyIO 4.14.2 for security fixes, and strengthened desktop packaging safeguards.
 
 ## v0.18.1
 

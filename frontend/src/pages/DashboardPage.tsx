@@ -1,5 +1,9 @@
 import {
+  Clock3,
+  Files,
+  HardDrive,
   House,
+  Library,
   PanelBottomClose,
   PanelLeftClose,
   PanelRightClose,
@@ -15,8 +19,9 @@ import { AsyncPanel } from "../components/AsyncPanel";
 import { ComparisonChartPanel } from "../components/ComparisonChartPanel";
 import { DistributionChartPanel } from "../components/DistributionChartPanel";
 import { DistributionList } from "../components/DistributionList";
-import { LibraryHistoryPanel } from "../components/LibraryHistoryPanel";
-import { StatCard } from "../components/StatCard";
+import { historyQuery } from "../lib/history-query";
+import { LibraryHistoryPanel, readHistoryRangeSelection } from "../components/LibraryHistoryPanel";
+import { SummaryMetrics } from "../components/SummaryMetrics";
 import { StatisticPanelLayoutControls } from "../components/StatisticPanelLayoutControls";
 import { StatisticPanelLayoutMigrationNotice } from "../components/StatisticPanelLayoutMigrationNotice";
 import { useAppData } from "../lib/app-data";
@@ -228,12 +233,14 @@ export function DashboardPage() {
   const [isHistoryPanelCollapsed, setIsHistoryPanelCollapsed] = useState(() =>
     readDashboardHistoryPanelCollapsedPreference(),
   );
+  const [historyRange, setHistoryRange] = useState(() => readHistoryRangeSelection(DASHBOARD_HISTORY_RANGE_STORAGE_KEY));
   const [selectedHistoryMetric, setSelectedHistoryMetric] = useState<LibraryHistoryMetricId>(() =>
     readDashboardHistoryMetricPreference(),
   );
   const { hasActiveJobs } = useScanJobs();
   const hadActiveJobsRef = useRef(hasActiveJobs);
   const comparisonAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const historyQueryRef = useRef<string | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
   const activeLayout = isEditingLayout ? draftLayout : savedLayout;
   const visiblePanels = useMemo(
@@ -318,10 +325,17 @@ export function DashboardPage() {
     } else {
       setIsHistoryRefreshing(true);
     }
+    const queryKey = JSON.stringify(historyQuery(selectedHistoryMetric, historyRange));
+    if (historyQueryRef.current !== queryKey) {
+      setDashboardHistory(null);
+      setIsHistoryLoading(true);
+    }
+    historyQueryRef.current = queryKey;
     setHistoryError(null);
 
     try {
-      const payload = await api.dashboardHistory(controller.signal);
+      const payload = await api.dashboardHistory(controller.signal, historyQuery(selectedHistoryMetric, historyRange));
+      if (controller.signal.aborted) return;
       setDashboardHistory(payload);
       writeDashboardHistoryCache(payload);
       setHistoryError(null);
@@ -333,11 +347,8 @@ export function DashboardPage() {
     } finally {
       if (historyAbortRef.current === controller) {
         historyAbortRef.current = null;
-        if (showLoading) {
-          setIsHistoryLoading(false);
-        } else {
-          setIsHistoryRefreshing(false);
-        }
+        setIsHistoryLoading(false);
+        setIsHistoryRefreshing(false);
       }
     }
   });
@@ -346,7 +357,7 @@ export function DashboardPage() {
     const hasCachedHistory = dashboardHistory !== null;
     setIsHistoryLoading(!hasCachedHistory);
     void loadDashboardHistory(!hasCachedHistory);
-  }, []);
+  }, [selectedHistoryMetric, historyRange]);
 
   useEffect(() => {
     const nextLayoutResult = getStatisticPanelLayoutReadResult("dashboard", DASHBOARD_LAYOUT_KEY, layoutOptions);
@@ -623,11 +634,44 @@ export function DashboardPage() {
   return (
     <>
       <section className="panel stack statistic-layout-header-panel">
-        <div className="panel-title-row panel-title-row-with-actions">
+        <div className="panel-title-row panel-title-row-with-actions dashboard-statistic-title-row">
           <div className="page-heading-row">
             <House aria-hidden="true" className="page-heading-icon" />
             <h2>{t("nav.dashboard")}</h2>
           </div>
+          <SummaryMetrics
+            className="dashboard-statistic-metrics"
+            items={[
+              {
+                id: "libraries",
+                label: t("dashboard.libraries"),
+                value: String(dashboard?.totals.libraries ?? 0),
+                description: t("dashboard.librariesMetricTooltip"),
+                Icon: Library,
+              },
+              {
+                id: "files",
+                label: t("dashboard.files"),
+                value: String(dashboard?.totals.files ?? 0),
+                description: t("dashboard.filesMetricTooltip"),
+                Icon: Files,
+              },
+              {
+                id: "storage",
+                label: t("dashboard.storage"),
+                value: formatBytes(dashboard?.totals.storage_bytes ?? 0),
+                description: t("dashboard.storageMetricTooltip"),
+                Icon: HardDrive,
+              },
+              {
+                id: "duration",
+                label: t("dashboard.duration"),
+                value: formatDuration(dashboard?.totals.duration_seconds ?? 0),
+                description: t("dashboard.durationMetricTooltip"),
+                Icon: Clock3,
+              },
+            ]}
+          />
           <StatisticPanelLayoutControls
             availableDefinitions={availablePanelDefinitions}
             isEditing={isEditingLayout}
@@ -657,19 +701,6 @@ export function DashboardPage() {
                 addStatisticPanelLayoutItem("dashboard", current, statisticId, layoutOptions)
               )
             }
-          />
-        </div>
-        <div className="card-grid grid">
-          <StatCard label={t("dashboard.libraries")} value={String(dashboard?.totals.libraries ?? 0)} />
-          <StatCard label={t("dashboard.files")} value={String(dashboard?.totals.files ?? 0)} tone="teal" />
-          <StatCard
-            label={t("dashboard.storage")}
-            value={formatBytes(dashboard?.totals.storage_bytes ?? 0)}
-            tone="blue"
-          />
-          <StatCard
-            label={t("dashboard.duration")}
-            value={formatDuration(dashboard?.totals.duration_seconds ?? 0)}
           />
         </div>
         <StatisticPanelLayoutMigrationNotice scope="dashboard" issues={layoutMigrationIssues} />
@@ -716,6 +747,7 @@ export function DashboardPage() {
                   currentResolutionCategoryIds={appSettings.resolution_categories?.map((category) => category.id) ?? []}
                   title={t("dashboard.history.title")}
                   emptyMessage={t("dashboard.history.empty")}
+                  onRangeChange={setHistoryRange}
                   rangeStorageKey={DASHBOARD_HISTORY_RANGE_STORAGE_KEY}
                   bodyId="dashboard-history-panel-body"
                   inDepthDolbyVisionProfiles={inDepthDolbyVisionProfiles}
