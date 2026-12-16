@@ -25,6 +25,7 @@ def create_engine_for_settings(settings: Settings) -> Engine:
         _sqlite_url(settings.database_path),
         connect_args={"check_same_thread": False, "timeout": settings.sqlite_busy_timeout_seconds},
         poolclass=NullPool,
+        hide_parameters=True,
         future=True,
     )
 
@@ -50,6 +51,12 @@ SessionLocal = sessionmaker(bind=ENGINE, autoflush=False, autocommit=False, expi
 
 
 SQLITE_ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
+    "local_accounts": {
+        "email": "ALTER TABLE local_accounts ADD COLUMN email VARCHAR(254)",
+    },
+    "login_sessions": {
+        "passkey_id": "ALTER TABLE login_sessions ADD COLUMN passkey_id VARCHAR(36) REFERENCES account_passkeys(id) ON DELETE SET NULL",
+    },
     "connector_connections": {
         "path_mapping_mode": (
             "ALTER TABLE connector_connections ADD COLUMN path_mapping_mode "
@@ -341,6 +348,9 @@ SQLITE_ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "trigger_source": "ALTER TABLE scan_jobs ADD COLUMN trigger_source VARCHAR(16) NOT NULL DEFAULT 'manual'",
         "trigger_details": "ALTER TABLE scan_jobs ADD COLUMN trigger_details JSON NOT NULL DEFAULT '{}'",
         "scan_summary": "ALTER TABLE scan_jobs ADD COLUMN scan_summary JSON NOT NULL DEFAULT '{}'",
+    },
+    "transcode_rules": {
+        "prevent_output_growth": "ALTER TABLE transcode_rules ADD COLUMN prevent_output_growth BOOLEAN NOT NULL DEFAULT 0",
     },
     "transcode_jobs": {
         "profile_id": "ALTER TABLE transcode_jobs ADD COLUMN profile_id INTEGER REFERENCES transcode_profiles(id) ON DELETE SET NULL",
@@ -1645,11 +1655,15 @@ def _apply_sqlite_additive_migrations(engine: Engine) -> None:
 
 def init_db(engine: Engine | None = None) -> None:
     from backend.app.db.base import Base
-    from backend.app.models import entities  # noqa: F401
+    from backend.app.models import entities, access  # noqa: F401
     from backend.app.services.duplicates import backfill_filename_pattern_signatures
     from backend.app.services.app_settings import get_app_settings
     from backend.app.services.quality_profiles import migrate_legacy_library_quality_profiles
-    from backend.app.services.transcode_automation import remove_unreferenced_builtin_transcode_presets
+    from backend.app.services.transcode_automation import (
+        remove_unreferenced_builtin_transcode_presets,
+        seed_standard_transcode_preset,
+    )
+    from backend.app.services.transcode_formatting_presets import seed_standard_formatting_presets
 
     active_engine = engine or ENGINE
     started = perf_counter()
@@ -1666,6 +1680,8 @@ def init_db(engine: Engine | None = None) -> None:
         logger.info("Database startup: %s filename signatures updated; checking profiles", updated)
         migrate_legacy_library_quality_profiles(db, app_settings.resolution_categories)
         remove_unreferenced_builtin_transcode_presets(db)
+        seed_standard_transcode_preset(db)
+        seed_standard_formatting_presets(db)
         db.commit()
     with active_engine.begin() as connection:
         connection.execute(text("PRAGMA optimize;"))

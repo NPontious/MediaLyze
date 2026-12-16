@@ -1,3 +1,5 @@
+import { useOptionalNotifications } from "../lib/notifications";
+import { useAuth, hasLibraryPermission } from "../lib/auth";
 import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -8,6 +10,8 @@ import { AnimatePresence, motion, useAnimation, type Transition } from "motion/r
 import { AnimatedSearchIcon } from "./AnimatedSearchIcon";
 import { BanIcon } from "./BanIcon";
 import { ConnectorProviderIcon } from "./ConnectorProviderIcon";
+import { HeaderBrand } from "./HeaderBrand";
+import { HeaderAccountMenu } from "./HeaderAccountMenu";
 import { FolderInputIcon } from "./FolderInputIcon";
 import { FolderOutputIcon } from "./FolderOutputIcon";
 import { GithubIcon } from "./GithubIcon";
@@ -129,14 +133,16 @@ type ScanMetric = {
   value: number;
 };
 
-function ScanJobCard({
+export function ScanJobCard({
   job,
   onStop,
   stopping,
+  canStop = true,
 }: {
   job: ScanJob;
   onStop: () => void;
   stopping: boolean;
+  canStop?: boolean;
 }) {
   const { t } = useTranslation();
   const [isMobile, setIsMobile] = useState(() => {
@@ -213,17 +219,21 @@ function ScanJobCard({
               : <FolderOutputIcon size={16} aria-hidden="true" />
             }
           </button>
-          <span className="scan-job-action-sep" aria-hidden="true" />
-          <button
-            type="button"
-            className="secondary icon-only-button scan-banner-stop"
-            aria-label={t("scanBanner.metrics.stopJob")}
-            title={t("scanBanner.metrics.stopJob")}
-            disabled={stopping}
-            onClick={onStop}
-          >
-            <BanIcon size={16} aria-hidden="true" />
-          </button>
+          {canStop ? (
+            <>
+              <span className="scan-job-action-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="secondary icon-only-button scan-banner-stop"
+                aria-label={t("scanBanner.metrics.stopJob")}
+                title={t("scanBanner.metrics.stopJob")}
+                disabled={stopping}
+                onClick={onStop}
+              >
+                <BanIcon size={16} aria-hidden="true" />
+              </button>
+            </>
+          ) : null}
         </div>
       </div>
     </div>
@@ -369,7 +379,9 @@ function ConnectorSyncJobCard({
 
 
 export function AppShell() {
+  const auth = useAuth();
   const { t } = useTranslation();
+  const notifications = useOptionalNotifications();
   const navigate = useNavigate();
   const location = useLocation();
   const { activeJobs, hasActiveJobs, stopLibrary } = useScanJobs();
@@ -382,11 +394,9 @@ export function AppShell() {
   const [showReleaseNotes, setShowReleaseNotes] = useState(initialCurrentReleaseNotesOpenRef.current);
   const [expandedReleaseVersion, setExpandedReleaseVersion] = useState(currentReleaseVersion);
   const [stoppingScans, setStoppingScans] = useState(false);
-  const [scanCancelError, setScanCancelError] = useState<string | null>(null);
   const isPageVisible = usePageVisibility();
   const [activeConnectorJobs, setActiveConnectorJobs] = useState<ActiveConnectorJob[]>([]);
   const [stoppingConnectorJobs, setStoppingConnectorJobs] = useState<Set<number>>(() => new Set());
-  const [connectorCancelError, setConnectorCancelError] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [downloadState, setDownloadState] = useState<InstallerDownloadState>("idle");
   const [releaseActionsMenuOpen, setReleaseActionsMenuOpen] = useState(false);
@@ -612,7 +622,6 @@ export function AppShell() {
 
   useEffect(() => {
     if (hadActiveJobsRef.current && !hasActiveJobs) {
-      setScanCancelError(null);
       void Promise.all([loadLibraries(true), loadDashboard(true)])
         .then(() => setSyncError(null))
         .catch((reason: Error) => {
@@ -627,10 +636,7 @@ export function AppShell() {
       <div className="bg-shapes" />
       <header className="panel hero-panel">
         <div className="app-header media-header">
-          <div className="app-title-block">
-            <NavLink to="/" end className="app-title-link" aria-label={`${t("app.title")} ${t("nav.homeAria")}`}>
-              <h1><span className="app-title-text">{t("app.title")}</span><img className="app-title-icon" src="/favicon.svg" alt="" /></h1>
-            </NavLink>
+          <HeaderBrand>
             <button
               type="button"
               className="app-version"
@@ -643,10 +649,10 @@ export function AppShell() {
             {updateAvailable && latestAvailableVersion ? (
               <span className="app-version-update">{t("releaseNotes.updateAvailable", { version: latestAvailableVersion })}</span>
             ) : null}
-          </div>
+          </HeaderBrand>
           <nav className="media-nav-panel" aria-label="Primary">
             <div className="media-nav-icons">
-              <NavLink
+              {(!auth.identity || auth.has("overview.dashboard")) && <NavLink
                 to="/"
                 end
                 aria-label={t("nav.homeAria")}
@@ -667,7 +673,7 @@ export function AppShell() {
                     </span>
                   </>
                 )}
-              </NavLink>
+              </NavLink>}
               <div
                 ref={librariesMenuRef}
                 className="media-nav-library-menu"
@@ -716,7 +722,7 @@ export function AppShell() {
                   </div>
                 ) : null}
               </div>
-              <NavLink
+              {(!auth.identity || auth.has("overview.compare")) && <NavLink
                 to="/files/compare"
                 end
                 aria-label={t("nav.compareAria")}
@@ -737,8 +743,8 @@ export function AppShell() {
                     </span>
                   </>
                 )}
-              </NavLink>
-              <NavLink
+              </NavLink>}
+              {(!auth.identity || auth.has("overview.storage")) && <NavLink
                 to="/storage-map"
                 end
                 aria-label={t("nav.storageMapAria")}
@@ -759,8 +765,8 @@ export function AppShell() {
                     </span>
                   </>
                 )}
-              </NavLink>
-              <NavLink
+              </NavLink>}
+              {(!auth.identity || hasLibraryPermission(auth.identity, "transcode.view")) && <NavLink
                 to="/transcoding"
                 end
                 aria-label={t("nav.transcodingAria")}
@@ -781,7 +787,7 @@ export function AppShell() {
                     </span>
                   </>
                 )}
-              </NavLink>
+              </NavLink>}
               <NavLink
                 to="/settings"
                 end
@@ -806,34 +812,33 @@ export function AppShell() {
                   </>
                 )}
               </NavLink>
+              {auth.identity && auth.identity.kind !== "desktop" ? (
+                <HeaderAccountMenu
+                  username={auth.identity.username}
+                  owner={auth.identity.owner}
+                  kind={auth.identity.kind}
+                  onSignOut={auth.logout}
+                />
+              ) : null}
             </div>
           </nav>
         </div>
         {activeJobs.length > 0 || activeConnectorJobs.length > 0 ? (
           <div className="scan-banner">
-            {scanCancelError ? (
-              <div className="scan-banner-error" role="alert">
-                {scanCancelError}
-              </div>
-            ) : null}
-            {connectorCancelError ? (
-              <div className="scan-banner-error" role="alert">
-                {connectorCancelError}
-              </div>
-            ) : null}
             <div className="scan-banner-list">
               {activeJobs.map((job) => (
                 <ScanJobCard
                   key={job.id}
                   job={job}
                   stopping={stoppingScans}
+                  canStop={!auth.identity || auth.has("library.scan", job.library_id)}
                   onStop={async () => {
                     setStoppingScans(true);
-                    setScanCancelError(null);
                     try {
                       await stopLibrary(job.library_id);
+                      notifications?.notify({ type: "info", message: t("notifications.actions.rest.scanCancelRequested", { defaultValue: "Scan cancellation requested." }), topicKey: `scan-job:${job.id}`, source: auth.has("library.read", job.library_id) ? { area: "library", href: `/libraries/${job.library_id}`, label: job.library_name ?? t("scanBanner.libraryFallback", { id: job.library_id }) } : { area: "settings", href: "/settings?section=accounts&account=me", label: t("access.myAccount") } });
                     } catch {
-                      setScanCancelError(t("scanBanner.cancelFailed"));
+                      notifications?.notify({ type: "error", message: t("scanBanner.cancelFailed"), topicKey: `scan-job:${job.id}`, source: auth.has("library.read", job.library_id) ? { area: "library", href: `/libraries/${job.library_id}`, label: job.library_name ?? t("scanBanner.libraryFallback", { id: job.library_id }) } : { area: "settings", href: "/settings?section=accounts&account=me", label: t("access.myAccount") } });
                     } finally {
                       setStoppingScans(false);
                     }
@@ -847,12 +852,12 @@ export function AppShell() {
                   stopping={stoppingConnectorJobs.has(activeJob.job.id)}
                   onStop={async () => {
                     setStoppingConnectorJobs((current) => new Set(current).add(activeJob.job.id));
-                    setConnectorCancelError(null);
                     try {
                       await api.cancelConnectorSync(activeJob.connection.id, activeJob.job.id);
+                      notifications?.notify({ type: "info", message: t("notifications.actions.rest.connectorCancelRequested", { defaultValue: "Sync cancellation requested." }), topicKey: `connector:${activeJob.connection.id}`, source: { area: "connectors", href: `/settings?section=jellyfin#connector-${activeJob.connection.id}`, label: activeJob.connection.name } });
                       setActiveConnectorJobs((current) => current.filter((entry) => entry.job.id !== activeJob.job.id));
                     } catch {
-                      setConnectorCancelError(t("connectors.syncBanner.cancelFailed"));
+                      notifications?.notify({ type: "error", message: t("connectors.syncBanner.cancelFailed"), topicKey: `connector:${activeJob.connection.id}`, source: { area: "connectors", href: `/settings?section=jellyfin#connector-${activeJob.connection.id}`, label: activeJob.connection.name } });
                     } finally {
                       setStoppingConnectorJobs((current) => {
                         const next = new Set(current);

@@ -21,6 +21,7 @@ from backend.app.schemas.app_settings import (
     ScanPerformanceRead,
     TranscodingSettingsRead,
     UiPreferencesRead,
+    NotificationSettings,
 )
 from backend.app.services.pattern_recognition import (
     default_pattern_recognition_settings,
@@ -250,6 +251,8 @@ def _deserialize_transcoding_settings(payload: Any) -> TranscodingSettingsRead:
         retry_count=int(candidate.get("retry_count", defaults.retry_count)),
         existing_output=candidate.get("existing_output", defaults.existing_output),
         remove_partial_output=bool(candidate.get("remove_partial_output", defaults.remove_partial_output)),
+        automation_trigger=candidate.get("automation_trigger", defaults.automation_trigger),
+        automation_interval_minutes=candidate.get("automation_interval_minutes", defaults.automation_interval_minutes),
     )
 
 
@@ -268,6 +271,7 @@ def _deserialize_history_retention(payload: Any) -> HistoryRetentionRead:
     candidate = payload if isinstance(payload, dict) else {}
     defaults = _default_history_retention()
     return HistoryRetentionRead(
+        notification_history_days=candidate.get("notification_history_days", defaults.notification_history_days),
         file_history=_deserialize_history_retention_bucket(candidate.get("file_history"), defaults.file_history),
         library_history=_deserialize_history_retention_bucket(candidate.get("library_history"), defaults.library_history),
         scan_history=_deserialize_history_retention_bucket(candidate.get("scan_history"), defaults.scan_history),
@@ -281,7 +285,12 @@ def _deserialize_ui_preferences(payload: Any) -> UiPreferencesRead:
     candidate = payload if isinstance(payload, dict) else {}
     language = candidate.get("interface_language")
     color_theme = candidate.get("color_theme")
+    try:
+        notifications = NotificationSettings.model_validate(candidate.get("notifications") or {})
+    except ValueError:
+        notifications = NotificationSettings()
     return UiPreferencesRead(
+        notifications=notifications,
         interface_language=language if language in ("en", "de", "es", "uk") else "en",
         color_theme=color_theme if color_theme in ("system", "light", "dark") else "system",
     )
@@ -451,9 +460,19 @@ def update_app_settings(
     next_transcoding = current.transcoding.model_copy(
         update=payload.transcoding.model_dump(exclude_none=True) if payload.transcoding is not None else {}
     )
-    next_ui_preferences = current.ui_preferences.model_copy(
-        update=payload.ui_preferences.model_dump(exclude_none=True) if payload.ui_preferences is not None else {}
+    ui_updates = (
+        payload.ui_preferences.model_dump(exclude_unset=True, exclude_none=True)
+        if payload.ui_preferences is not None else {}
     )
+    if "notifications" in ui_updates:
+        ui_updates["notifications"] = {
+            **current.ui_preferences.notifications.model_dump(),
+            **ui_updates["notifications"],
+        }
+    next_ui_preferences = UiPreferencesRead.model_validate({
+        **current.ui_preferences.model_dump(),
+        **ui_updates,
+    })
     next_pattern_recognition = current.pattern_recognition.model_copy(deep=True)
     if payload.pattern_recognition is not None:
         pattern_payload = payload.pattern_recognition
@@ -513,6 +532,8 @@ def update_app_settings(
             history_retention_updates[key] = getattr(current.history_retention, key).model_copy(
                 update=bucket_update.model_dump(exclude_none=True)
             )
+    if payload.history_retention is not None and payload.history_retention.notification_history_days is not None:
+        history_retention_updates["notification_history_days"] = payload.history_retention.notification_history_days
     next_history_retention = current.history_retention.model_copy(
         update=history_retention_updates
     )

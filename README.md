@@ -2,6 +2,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img alt="AGPL-3.0 License" src="https://img.shields.io/badge/License-AGPL--3.0-blue.svg"></a>
+  <a href="https://discord.gg/xWqbtJFeAk"><img alt="Join the MediaLyze Discord" src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white"></a>
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white">
   <img alt="React 19" src="https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white">
@@ -33,7 +34,7 @@
 MediaLyze is built for self-hosted setups that need visibility into large media collections without depending on external services and designed around ffprobe with normalized metadata.
 
 Everything with a simple deployment model: one container, one SQLite database, one UI.
-Bring your own auth (for now).
+Server installations use [local accounts and permissions](docs/user-access.md). Create an Owner account on first access after upgrading from 0.19.x.
 
 ## Features
 
@@ -62,6 +63,11 @@ Bring your own auth (for now).
     <td><img alt="Running transcode" src="docs/images/2026-10-02/Transcoding_Page.png"></td>
   </tr>
 </table>
+
+## Community
+
+Join the [MediaLyze Discord](https://discord.gg/xWqbtJFeAk) for setup help, feedback, and release announcements. Report reproducible bugs on [GitHub Issues](https://github.com/NPontious/MediaLyze/issues).
+
 ## Quick Start
 
 ### Docker Compose
@@ -194,7 +200,9 @@ Windows PowerShell:
 .\scripts\dev-local.ps1
 ```
 
-Both scripts expect:
+The macOS/Linux script creates the Python virtual environment and installs missing Python and frontend dependencies automatically. If Node.js 22.12 or newer or npm is missing, it installs Node.js locally under `.local-config` on supported 64-bit Linux and macOS systems. It requires Python 3.12 or newer (including `venv`), curl, tar, a SHA-256 utility, and network access for the initial installation. Its default media root is your Desktop if present, otherwise it creates `media` in the repository. An explicitly supplied `MEDIA_ROOT` must already exist.
+
+The Windows script expects:
 
 - `.venv` with `pip install -e ".[dev]"`
 - `frontend/node_modules` from `npm --prefix frontend install`
@@ -244,7 +252,7 @@ The most commonly used variables are:
 - `MEDIALYZE_TRANSCODE_OUTPUT_ROOT`: optional writable path inside the runtime for separate transcoded output; Compose maps this to `/transcode-output`
 - `MEDIALYZE_HW_RENDER_NODE`: optional Linux DRM render node override for Intel/AMD VAAPI/QSV, for example `/dev/dri/renderD128`; when omitted MediaLyze probes every visible render node and selects a passing device automatically
 - `TRANSCODE_OUTPUT_HOST_DIR`: Compose host directory for `/transcode-output`, default `./Transcode_Output`
-- `JELLYFIN_API_KEY_FILE`: optional path to a Jellyfin API-key secret file; see [Jellyfin integration](docs/jellyfin.md)
+- `JELLYFIN_API_KEY_FILE`: optional path to a Jellyfin API-key secret file; see [Jellyfin integration](docs/connectors.md#jellyfin-integration)
 - `PUID` / `PGID`: optional runtime user/group ids for shared-folder permission setups; set both or leave both unset to keep the default root runtime user
 
 `MEDIA_ROOT` should be mounted read-only in production.
@@ -269,7 +277,7 @@ pinned and checksummed in [docs/ffmpeg-manifest.json](docs/ffmpeg-manifest.json)
 Ignore rules use glob patterns matched against the normalized relative path inside each library. MediaLyze ships editable built-in defaults for common system and temporary paths such as `*/.DS_Store`, `*/@eaDir/*`, `*/.deletedByTMM/*`, and `*.part`. Set `DISABLE_DEFAULT_IGNORE_PATTERNS=true` if you do not want those defaults preloaded on first start.
 See [docs/patterns.md](docs/patterns.md) for folder discovery, series recognition, bonus-content rules, and ignore-pattern examples.
 
-Provider-neutral connections, conservative automatic path inference, automatic/manual library assignment, synchronization, and provider development are documented in [docs/connectors.md](docs/connectors.md). Jellyfin-specific permissions, playback-data privacy, compatibility, and secret handling are documented in [docs/jellyfin.md](docs/jellyfin.md). `JELLYFIN_API_KEY_FILE` applies only to the migrated standard Jellyfin connection; additional Jellyfin servers can be configured in the shared Connector Settings accordions. Remaining read-only diagnostics stages are tracked in [docs/connector-ui-deferred.md](docs/connector-ui-deferred.md).
+Provider-neutral connections, conservative automatic path inference, automatic/manual library assignment, synchronization, and provider development are documented in [docs/connectors.md](docs/connectors.md). Jellyfin-specific permissions, playback-data privacy, compatibility, and secret handling are documented in [docs/connectors.md#jellyfin-integration](docs/connectors.md#jellyfin-integration). `JELLYFIN_API_KEY_FILE` applies only to the migrated standard Jellyfin connection; additional Jellyfin servers can be configured in the shared Connector Settings accordions. Remaining read-only diagnostics stages are tracked in [docs/connectors.md#remaining-connector-work](docs/connectors.md#remaining-connector-work).
 
 Repository automation, Docker and desktop publishing, manual workflow controls, and release recovery are documented in [docs/github_actions.md](docs/github_actions.md).
 

@@ -1,3 +1,6 @@
+import type { NotificationHistoryWrite, NotificationHistoryPage, NotificationHistoryItem } from "./notification-history";
+import type { NotificationSettings } from "./notification-settings";
+import { sessionFetch } from "./access-session";
 export type DistributionItem = {
   label: string;
   value: number;
@@ -1454,6 +1457,7 @@ export type TranscodePresetDefinition = {
   subtitle_rules: TranscodePresetStreamRule[];
   external_subtitle_rules: TranscodePresetStreamRule[];
   default_video_action: "copy" | "convert" | "remove";
+  copy_dolby_vision_video?: boolean;
   default_audio_action: "copy" | "convert" | "remove";
   default_subtitle_action: "copy" | "convert" | "remove";
   default_external_subtitle_action: "copy" | "convert" | "remove";
@@ -1508,7 +1512,7 @@ export type TranscodeCondition = {
 
 export type TranscodeConditionGroup = {
   type: "group";
-  operator: "and" | "or";
+  operator: "and" | "or" | "xor";
   children: Array<TranscodeCondition | TranscodeConditionGroup>;
 };
 
@@ -1525,9 +1529,29 @@ export type TranscodeRule = {
   profile_version: number;
   output_mode: "transcode_output" | "same_directory" | "replace_original";
   output_subfolder: string;
+  prevent_output_growth?: boolean;
   replacement_approved: boolean;
   created_at: string;
   updated_at: string;
+};
+
+export type TranscodeRuleTestAsset = { id: number; filename: string; title: string | null; library_id: number };
+export type TranscodeRuleTestTrace = {
+  matched: boolean;
+  values: Array<string | number | boolean>;
+  children: TranscodeRuleTestTrace[];
+};
+export type TranscodeRuleTestRequest = Pick<TranscodeRule, "library_ids" | "conditions" | "profile_id" | "output_mode" | "output_subfolder" | "prevent_output_growth"> & {
+  file_id: number;
+  rule_id?: number;
+};
+export type TranscodeRuleTestResult = {
+  in_scope: boolean;
+  trace: TranscodeRuleTestTrace;
+  status: "matched" | "unmatched" | "blocked" | "skipped";
+  reason: string | null;
+  output_path: string | null;
+  output_relative_path: string | null;
 };
 
 export type TranscodeAutomationScope = {
@@ -1535,6 +1559,7 @@ export type TranscodeAutomationScope = {
   library_ids?: number[];
   source_file_ids?: number[];
   retry_failed?: boolean;
+  preview_all?: boolean;
   limit?: number;
 };
 
@@ -1557,6 +1582,7 @@ export type TranscodeAutomationDecision = {
 };
 
 export type TranscodeAutomationPreview = {
+  run_id?: number | null;
   generated_at: string;
   total_files: number;
   matched: number;
@@ -1586,7 +1612,7 @@ export type TranscodeAutomationRun = {
   failed: number;
   canceled: number;
   current_page: number;
-  summary: Record<string, unknown>;
+  summary: Record<string, unknown> & { preview_items?: Omit<TranscodeAutomationDecision, "plan">[] };
   error: string | null;
   cancellation_requested: boolean;
   created_at: string;
@@ -1821,6 +1847,7 @@ export type TranscodeFileSummary = {
 };
 
 export type TranscodeJob = {
+  origin?: { kind: string; id: string; name: string } | null;
   id: number;
   group_id: number;
   library_id: number;
@@ -2091,6 +2118,7 @@ export type AppSettings = {
   };
   transcoding?: TranscodingSettings;
   history_retention?: {
+    notification_history_days?: number;
     file_history: {
       days: number;
       storage_limit_gb: number;
@@ -2111,6 +2139,7 @@ export type AppSettings = {
   ui_preferences?: {
     interface_language: "en" | "de" | "es" | "uk";
     color_theme: "system" | "light" | "dark";
+    notifications?: NotificationSettings;
   };
   feature_flags: {
     hide_automatic_update_reminders?: boolean;
@@ -2125,6 +2154,8 @@ export type AppSettings = {
   };
 };
 
+export type TranscodeAutomationTrigger = "scan" | "manual" | "interval";
+
 export type TranscodingSettings = {
   execution_mode: "hardware_required" | "cpu_only";
   cpu_budget_percent: number;
@@ -2135,6 +2166,8 @@ export type TranscodingSettings = {
   retry_count: number;
   existing_output: "fail" | "skip";
   remove_partial_output: boolean;
+  automation_trigger?: TranscodeAutomationTrigger;
+  automation_interval_minutes?: number;
 };
 
 export type HistoryStorageCategory = {
@@ -2173,14 +2206,19 @@ export type HistoryReconstructionResult = {
 };
 
 export type HistoryReconstructionStatus = {
-  status: "idle" | "queued" | "running" | "completed" | "failed";
+  job_id?: string | null;
+  library_ids?: number[];
+  origin?: { kind: string; id: string; name: string } | null;
+  status: "idle" | "queued" | "running" | "completed" | "failed" | "canceled";
   phase:
     | "idle"
     | "loading_libraries"
     | "loading_library"
     | "reconstructing_file_history"
     | "reconstructing_library_history"
+    | "saving_history"
     | "completed"
+    | "canceled"
     | "failed";
   started_at: string | null;
   finished_at: string | null;
@@ -2199,6 +2237,7 @@ export type HistoryReconstructionStatus = {
 };
 
 export type ScanJob = {
+  origin?: { kind: string; id: string; name: string } | null;
   id: number;
   library_id: number;
   library_name: string | null;
@@ -2281,6 +2320,8 @@ export type ScanSummary = {
 };
 
 export type RecentScanJob = {
+  quality_progress?: ScanJob | null;
+  origin?: { kind: string; id: string; name: string } | null;
   id: number;
   library_id: number;
   library_name: string | null;
@@ -2415,7 +2456,7 @@ const LIBRARY_FILE_FILTER_QUERY_KEYS: Array<[LibraryFileSearchField, string]> = 
 ];
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${path}`, {
+  const response = await sessionFetch(`${API_PREFIX}${path}`, {
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
@@ -2632,9 +2673,11 @@ export const api = {
     ),
   activeScanJobs: () => request<ScanJob[]>("/scan-jobs/active"),
   historyStorage: () => request<HistoryStorage>("/history-storage"),
-  historyReconstructionStatus: () => request<HistoryReconstructionStatus>("/history/reconstruct"),
-  reconstructHistory: () =>
-    request<HistoryReconstructionStatus>("/history/reconstruct", {
+  historyReconstructionStatus: (libraryId?: number) => request<HistoryReconstructionStatus>(
+    libraryId === undefined ? "/history/reconstruct" : `/libraries/${libraryId}/history/reconstruct`,
+  ),
+  reconstructHistory: (libraryId?: number) =>
+    request<HistoryReconstructionStatus>(libraryId === undefined ? "/history/reconstruct" : `/libraries/${libraryId}/history/reconstruct`, {
       method: "POST",
     }),
   recentScanJobs: (params?: {
@@ -2659,6 +2702,8 @@ export const api = {
     const query = searchParams.toString();
     return request<RecentScanJobPage>(`/scan-jobs/recent${query ? `?${query}` : ""}`);
   },
+  deleteScanJob: (jobId: number, finishedAt: string) =>
+    request<void>(`/scan-jobs/${jobId}?${new URLSearchParams({ finished_at: finishedAt })}`, { method: "DELETE" }),
   scanJobDetail: (jobId: string | number) => request<ScanJobDetail>(`/scan-jobs/${jobId}`),
   libraries: () => request<LibrarySummary[]>("/libraries"),
   librarySummary: (id: string | number, signal?: AbortSignal) =>
@@ -2767,7 +2812,7 @@ export const api = {
     id: string | number,
     params?: Omit<LibraryFilesRequestParams, "offset" | "limit">,
   ): Promise<DownloadedCsv> => {
-    const response = await fetch(`${API_PREFIX}${buildLibraryFilesPath(id, params, "/files/export.csv")}`, {
+    const response = await sessionFetch(`${API_PREFIX}${buildLibraryFilesPath(id, params, "/files/export.csv")}`, {
       signal: params?.signal,
     });
 
@@ -2783,7 +2828,7 @@ export const api = {
     };
   },
   downloadFileChaptersCsv: async (id: string | number, signal?: AbortSignal): Promise<DownloadedCsv> => {
-    const response = await fetch(`${API_PREFIX}/files/${id}/chapters/export.csv`, { signal });
+    const response = await sessionFetch(`${API_PREFIX}/files/${id}/chapters/export.csv`, { signal });
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       const detail = payload?.detail ?? response.statusText;
@@ -2799,7 +2844,7 @@ export const api = {
     options: { download?: boolean; signal?: AbortSignal } = {},
   ): Promise<DownloadedCsv> => {
     const query = options.download ? "?download=1" : "";
-    const response = await fetch(`${API_PREFIX}/files/${id}/cover${query}`, { signal: options.signal });
+    const response = await sessionFetch(`${API_PREFIX}/files/${id}/cover${query}`, { signal: options.signal });
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       const detail = payload?.detail ?? response.statusText;
@@ -2944,6 +2989,7 @@ export const api = {
     profile_id: number;
     output_mode?: TranscodeRule["output_mode"];
     output_subfolder?: string;
+    prevent_output_growth?: boolean;
   }) => request<TranscodeRule>("/transcoding/rules", {
     method: "POST",
     body: JSON.stringify(payload),
@@ -2957,6 +3003,7 @@ export const api = {
     profile_id: number;
     output_mode: TranscodeRule["output_mode"];
     output_subfolder: string;
+    prevent_output_growth?: boolean;
   }>) => request<TranscodeRule>(`/transcoding/rules/${id}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
@@ -2970,6 +3017,10 @@ export const api = {
     method: "POST",
     body: JSON.stringify({ confirm }),
   }),
+  searchTranscodeRuleAssets: (query: string, signal?: AbortSignal) =>
+    request<TranscodeRuleTestAsset[]>(`/transcoding/automation/test-assets?${new URLSearchParams({ q: query })}`, { signal }),
+  testTranscodeRule: (payload: TranscodeRuleTestRequest, signal?: AbortSignal) =>
+    request<TranscodeRuleTestResult>("/transcoding/automation/test-rule", { method: "POST", body: JSON.stringify(payload), signal }),
   previewTranscodeAutomation: (payload: TranscodeAutomationScope = {}) => request<TranscodeAutomationPreview>("/transcoding/automation/preview", {
     method: "POST",
     body: JSON.stringify(payload),
@@ -3018,7 +3069,7 @@ export const api = {
   deleteTranscodeJob: (id: string | number) => request<void>(`/transcode-jobs/${id}`, { method: "DELETE" }),
   cancelTranscodeJob: (id: string | number) =>
     request<TranscodeJob>(`/transcode-jobs/${id}/cancel`, { method: "POST" }),
-  browse: (path = ".") => request<BrowseResponse>(`/browse?path=${encodeURIComponent(path)}`),
+  browse: (path = ".", scope?: { context: "create" | "edit"; libraryId?: number }) => request<BrowseResponse>(`/browse?path=${encodeURIComponent(path)}${scope ? `&context=${scope.context}${scope.libraryId !== undefined ? `&library_id=${scope.libraryId}` : ""}` : ""}`),
   inspectPath: (path: string) =>
     request<PathInspection>("/paths/inspect", {
       method: "POST",
@@ -3066,8 +3117,8 @@ export const api = {
       { method: "POST" },
     ),
   activeConnectorJobs: () => request<Array<{ connection: Pick<ConnectorConnection, "id" | "name" | "provider">; job: ConnectorSyncJob }>>("/connector-jobs/active"),
-  connectorSyncStatus: (id: number) =>
-    request<ConnectorSyncJob | null>(`/connectors/${id}/sync/status`),
+  connectorSyncStatus: (id: number, jobId?: number) =>
+    request<ConnectorSyncJob | null>(`/connectors/${id}/sync/status${jobId ? `?job_id=${jobId}` : ""}`),
   connectorUsers: (id: number) => request<ConnectorUser[]>(`/connectors/${id}/users`),
   updateConnectorUsers: (id: number, enabledUserIds: string[]) =>
     request<ConnectorUser[]>(`/connectors/${id}/users`, {
@@ -3142,7 +3193,9 @@ export const api = {
     request<{ job_id: number | null; status: string | null; cancellation_requested: boolean }>(`/jellyfin/sync/cancel${jobId ? `?job_id=${jobId}` : ""}`, {
       method: "POST",
     }),
-  jellyfinSyncStatus: () => request<JellyfinSyncStatus>("/jellyfin/sync/status"),
+  jellyfinSyncStatus: (jobId?: number) => request<JellyfinSyncStatus>(
+    `/jellyfin/sync/status${jobId ? `?job_id=${jobId}` : ""}`,
+  ),
   jellyfinUsers: () => request<JellyfinUser[]>("/jellyfin/users"),
   updateJellyfinUsers: (enabledUserIds: string[]) =>
     request<JellyfinUser[]>("/jellyfin/users", {
@@ -3213,6 +3266,8 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ linked_library_id: linkedLibraryId }),
     }),
+  notificationHistory: (q = "", beforeId?: number) => request<NotificationHistoryPage>(`/notification-history?${new URLSearchParams({ q, ...(beforeId ? { before_id: String(beforeId) } : {}) })}`),
+  recordNotification: (payload: NotificationHistoryWrite) => request<NotificationHistoryItem | void>("/notification-history", { method: "POST", body: JSON.stringify(payload) }),
   updateAppSettings: (payload: {
     ignore_patterns?: string[];
     user_ignore_patterns?: string[];
@@ -3246,6 +3301,7 @@ export const api = {
     };
     transcoding?: Partial<TranscodingSettings>;
     history_retention?: {
+      notification_history_days?: number;
       file_history?: {
         days?: number;
         storage_limit_gb?: number;
@@ -3266,6 +3322,7 @@ export const api = {
     ui_preferences?: {
       interface_language?: "en" | "de" | "es" | "uk";
       color_theme?: "system" | "light" | "dark";
+      notifications?: Partial<NotificationSettings>;
     };
     feature_flags?: {
       hide_automatic_update_reminders?: boolean;

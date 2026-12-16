@@ -1320,7 +1320,7 @@ def test_linux_vendor_render_node_keeps_cpu_media_engine_visible_without_encoder
     ]
 
 
-def test_linux_render_metadata_uses_uevent_when_sysfs_vendor_is_hidden(monkeypatch) -> None:
+def test_linux_render_metadata_uses_uevent_when_sysfs_vendor_is_hidden(monkeypatch, tmp_path) -> None:
     def fake_read(path):
         if path.name == "uevent":
             return "PCI_ID=8086:46A6\nDRIVER=i915\n"
@@ -1328,6 +1328,13 @@ def test_linux_render_metadata_uses_uevent_when_sysfs_vendor_is_hidden(monkeypat
 
     monkeypatch.setattr(transcoding, "_read_optional_text", fake_read)
 
+    # Keep symlink/exists lookups isolated too, regardless of the host's real GPU.
+    real_path = transcoding.Path
+
+    def isolated_path(value):
+        return tmp_path / "drm" if str(value) == "/sys/class/drm" else real_path(value)
+
+    monkeypatch.setattr(transcoding, "Path", isolated_path)
     metadata = transcoding._linux_render_device_metadata("/dev/dri/renderD128")
 
     assert metadata["vendor"] == "intel"
@@ -1722,7 +1729,10 @@ def test_progress_without_time_or_frame_rate_remains_unknown() -> None:
     assert job.eta_seconds is None
 
 
-def test_successful_execution_publishes_variant_without_touching_source(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("prevent_growth", [False, True])
+def test_successful_execution_publishes_variant_without_touching_source(monkeypatch, tmp_path, prevent_growth) -> None:
+    import backend.app.models.access  # Register the job authority table for isolated test runs.
+
     factory = _session_factory()
     monkeypatch.setattr(transcoding, "SessionLocal", factory)
     monkeypatch.setattr(transcoding, "get_transcode_capabilities", lambda *_args, **_kwargs: _capabilities())
@@ -1774,7 +1784,10 @@ def test_successful_execution_publishes_variant_without_touching_source(monkeypa
         source_before = source_path.read_bytes()
         plan = _compatibility_plan()
         plan.video_streams[0].frame_rate = 12
-        job, _validation = transcoding.queue_transcode_job(db, _settings(tmp_path), media_file, plan)
+        job, _validation = transcoding.queue_transcode_job(
+            db, _settings(tmp_path), media_file, plan,
+            rule_snapshot={"rule": {"prevent_output_growth": True}} if prevent_growth else None,
+        )
         job_id = job.id
         output_path = Path(job.output_path_snapshot)
 
@@ -1784,6 +1797,14 @@ def test_successful_execution_publishes_variant_without_touching_source(monkeypa
         completed = db.get(TranscodeJob, job_id)
         variant = db.scalar(select(TranscodeVariant).where(TranscodeVariant.job_id == job_id))
         assert completed is not None
+        if prevent_growth:
+            assert completed.status == JobStatus.failed
+            assert "exceeded the source size" in completed.error
+            assert variant is None
+            assert not output_path.exists()
+            assert not Path(completed.temporary_path).exists()
+            assert source_path.read_bytes() == source_before
+            return
         assert completed.status == JobStatus.completed
         assert completed.progress_percent == 100
         assert variant is not None

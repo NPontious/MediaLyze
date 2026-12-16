@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useAutosaveNotifications } from "../lib/notification-actions";
+import { identityGeneration } from "../lib/access-session";
+import { NotificationHistoryPanel, NotificationRetentionControl } from "../components/NotificationHistoryPanel";
+import { LogsSection, SettingsSection } from "../components/LogsSection";
+import { NotificationSettingsPanel } from "../components/NotificationSettingsPanel";
+import { AccountsPanel } from "../components/AccountsPanel";
+import { useAuth, hasLibraryPermission } from "../lib/auth";
+import { preferenceStorage } from "../lib/preference-storage";
+import { trackExplicitJobStart } from "../lib/notification-job-tracking";
+import { useNotifications } from "../lib/notifications";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
@@ -14,7 +24,6 @@ import {
   History,
   Lock,
   Plus,
-  Proportions,
   RefreshCw,
   Save,
   Search,
@@ -23,6 +32,7 @@ import {
   SlidersHorizontal,
   SquareArrowOutUpRight,
   Trash2,
+  User,
   X,
 } from "lucide-react";
 
@@ -37,7 +47,9 @@ import { DeleteIcon } from "../components/DeleteIcon";
 import { PanelLeftToggleIcon } from "../components/PanelLeftToggleIcon";
 import { PathBrowser } from "../components/PathBrowser";
 import { RemoveIcon } from "../components/RemoveIcon";
+import { SettingsInlineLabelInput } from "../components/SettingsInlineLabelInput";
 import { SquarePenIcon } from "../components/SquarePenIcon";
+import { TranscodeAutomationHistory } from "../components/TranscodeAutomationHistory";
 import { TranscodeHistorySettingsPanel } from "../components/TranscodeHistorySettingsPanel";
 import { TranscodingSettingsPanel } from "../components/TranscodingSettingsPanel";
 import { TranscodingPresetsSettingsPanel } from "../components/TranscodingPresetsSettingsPanel";
@@ -214,20 +226,25 @@ type PatternSectionKey =
   | "duplicate_filename_suffix_regexes"
   | "bonus_folder_patterns";
 
+type PatternRecognitionListSectionKey = Exclude<PatternSectionKey, "duplicate_filename_suffix_regexes">;
+type PatternRecognitionSectionToggleKey = PatternRecognitionListSectionKey | "duplicate_matching" | "show_season_settings";
+
 type PatternRecognitionSectionHeaderOptions = {
   titleAddon?: ReactNode;
   headerAction?: ReactNode;
+  showCount?: boolean;
 };
 
-type PatternRecognitionSectionState = Record<PatternSectionKey, boolean>;
+type PatternRecognitionSectionState = Record<PatternRecognitionSectionToggleKey, boolean>;
 
 const PATTERN_RECOGNITION_SECTION_STORAGE_KEY = "medialyze-pattern-recognition-sections";
 
 const DEFAULT_PATTERN_RECOGNITION_SECTION_STATE: PatternRecognitionSectionState = {
   series_folder_regexes: true,
   season_folder_regexes: true,
-  duplicate_filename_suffix_regexes: true,
   bonus_folder_patterns: false,
+  duplicate_matching: true,
+  show_season_settings: true,
 };
 
 const PATTERN_DOCS_URL = "https://github.com/NPontious/MediaLyze/blob/dev/docs/patterns.md";
@@ -267,7 +284,7 @@ function normalizePatternRecognitionSectionState(value: unknown): PatternRecogni
   }
 
   const candidate = value as Partial<Record<PatternSectionKey, unknown> & Record<string, unknown>>;
-  for (const key of Object.keys(state) as PatternSectionKey[]) {
+  for (const key of Object.keys(state) as PatternRecognitionSectionToggleKey[]) {
     if (typeof candidate[key] === "boolean") {
       state[key] = candidate[key];
     }
@@ -287,7 +304,7 @@ function getPatternRecognitionSectionState(): PatternRecognitionSectionState {
     return DEFAULT_PATTERN_RECOGNITION_SECTION_STATE;
   }
 
-  const raw = window.localStorage.getItem(PATTERN_RECOGNITION_SECTION_STORAGE_KEY);
+  const raw = preferenceStorage.getItem(PATTERN_RECOGNITION_SECTION_STORAGE_KEY);
   if (!raw) {
     return DEFAULT_PATTERN_RECOGNITION_SECTION_STATE;
   }
@@ -302,7 +319,7 @@ function getPatternRecognitionSectionState(): PatternRecognitionSectionState {
 function savePatternRecognitionSectionState(state: PatternRecognitionSectionState): PatternRecognitionSectionState {
   const normalized = normalizePatternRecognitionSectionState(state);
   if (typeof window !== "undefined") {
-    window.localStorage.setItem(PATTERN_RECOGNITION_SECTION_STORAGE_KEY, JSON.stringify(normalized));
+    preferenceStorage.setItem(PATTERN_RECOGNITION_SECTION_STORAGE_KEY, JSON.stringify(normalized));
   }
   return normalized;
 }
@@ -493,6 +510,26 @@ function activeQualityMetrics(profile: QualityProfile): string[] {
   ];
 }
 
+type QualityProfileTab = QualityProfileMediaType | "resolutionCategories";
+
+const QUALITY_PROFILE_MEDIA_TYPES: QualityProfileMediaType[] = ["video", "music", "audiobook"];
+
+function qualityProfileTabFromSearchParams(
+  section: string | null,
+  tab: string | null,
+  canViewQualityProfiles: boolean,
+  canViewResolutionCategories: boolean,
+): QualityProfileTab | null {
+  if (section === "resolution-categories" || section === "resolutionCategories" || tab === "resolution-categories") {
+    return canViewResolutionCategories ? "resolutionCategories" : null;
+  }
+  if (tab && QUALITY_PROFILE_MEDIA_TYPES.includes(tab as QualityProfileMediaType)) {
+    return canViewQualityProfiles ? (tab as QualityProfileMediaType) : null;
+  }
+  if (canViewQualityProfiles) return "video";
+  return canViewResolutionCategories ? "resolutionCategories" : null;
+}
+
 function setQualityMetricActive(profile: QualityProfile, metric: string, active: boolean): QualityProfile {
   const current = activeQualityMetrics(profile);
   const active_metrics = active
@@ -671,6 +708,7 @@ function formatScanJobType(
   t: (key: string, options?: Record<string, unknown>) => string,
   value: string,
 ) {
+  if (value === "quality_recompute") return t("scanLogs.jobTypeQuality");
   return value === "full" ? t("scanLogs.jobTypeFull") : t("scanLogs.jobTypeIncremental");
 }
 
@@ -795,7 +833,6 @@ const SETTINGS_NAV_GROUPS: SettingsNavigationGroup[] = [
     items: [
       { id: "qualityProfiles", labelKey: "libraries.qualityProfiles.title", icon: SlidersHorizontal },
       { id: "compatibilityProfiles", labelKey: "compatibilityProfiles.navigationTitle", icon: Cpu },
-      { id: "resolutionCategories", labelKey: "libraries.resolutionCategories.title", icon: Proportions },
       { id: "patternRecognition", labelKey: "libraries.settingsNavigationPatternRecognition", icon: FingerprintPattern },
     ],
   },
@@ -803,6 +840,7 @@ const SETTINGS_NAV_GROUPS: SettingsNavigationGroup[] = [
     id: "application",
     labelKey: "libraries.settingsGroups.application",
     items: [
+      { id: "accounts", labelKey: "access.title", icon: User },
       { id: "appSettings", labelKey: "libraries.appSettings", icon: Settings },
       { id: "transcoding", labelKey: "transcoding.settingsTitle", icon: Cpu },
       { id: "transcodingPresets", labelKey: "transcoding.presetsSettingsTitle", icon: Save },
@@ -812,8 +850,7 @@ const SETTINGS_NAV_GROUPS: SettingsNavigationGroup[] = [
     id: "maintenanceDiagnostics",
     labelKey: "libraries.settingsGroups.maintenanceDiagnostics",
     items: [
-      { id: "historyRetention", labelKey: "libraries.historyRetention.title", icon: History },
-      { id: "recentScanLogs", labelKey: "scanLogs.title", icon: Archive },
+      { id: "logs", labelKey: "logs.title", icon: Archive },
     ],
   },
 ];
@@ -880,10 +917,10 @@ const SETTINGS_SEARCH_TARGET_DEFINITIONS: SettingsSearchTargetDefinition[] = [
   },
   {
     id: "settings-panel-resolution-categories",
-    panel: "resolutionCategories",
+    panel: "qualityProfiles",
     labelKey: "libraries.resolutionCategories.title",
     aliases: ["resolution", "resolutions", "auflösung", "auflösungen"],
-    focus: "settings-panel-resolutionCategories",
+    focus: "quality-profile-media-tab-resolution-categories",
   },
   {
     id: "settings-panel-pattern-recognition",
@@ -891,6 +928,13 @@ const SETTINGS_SEARCH_TARGET_DEFINITIONS: SettingsSearchTargetDefinition[] = [
     labelKey: "libraries.settingsNavigationPatternRecognition",
     aliases: ["patterns", "ignore patterns", "folder patterns", "muster", "ausschlussmuster"],
     focus: "settings-panel-patternRecognition",
+  },
+  {
+    id: "notification-settings",
+    panel: "appSettings",
+    labelKey: "notifications.title",
+    aliases: ["notifications", "toasts", "benachrichtigungen", "meldungen"],
+    focus: "notification-settings",
   },
   {
     id: "settings-panel-app-settings",
@@ -963,15 +1007,36 @@ const SETTINGS_SEARCH_TARGET_DEFINITIONS: SettingsSearchTargetDefinition[] = [
     focus: "transcoding-federation",
   },
   {
+    id: "settings-panel-logs",
+    panel: "logs",
+    labelKey: "logs.title",
+    aliases: ["logs", "protokolle", "notifications", "notification history", "transcoding history"],
+    focus: "settings-panel-logs",
+  },
+  {
+    id: "settings-panel-notification-history",
+    panel: "logs",
+    labelKey: "logs.notifications",
+    aliases: ["notification history", "notifications", "benachrichtigungsverlauf", "meldungen"],
+    focus: "settings-panel-notificationHistory",
+  },
+  {
+    id: "settings-panel-transcode-history",
+    panel: "logs",
+    labelKey: "transcoding.globalHistory",
+    aliases: ["transcode history", "transcoding history", "transkodierungsverlauf"],
+    focus: "settings-panel-transcodeHistory",
+  },
+  {
     id: "settings-panel-history-retention",
-    panel: "historyRetention",
+    panel: "logs",
     labelKey: "libraries.historyRetention.title",
     aliases: ["history", "retention", "verlauf", "aufbewahrung"],
     focus: "settings-panel-historyRetention",
   },
   {
     id: "settings-panel-recent-scan-logs",
-    panel: "recentScanLogs",
+    panel: "logs",
     labelKey: "scanLogs.title",
     aliases: ["scan logs", "scans", "protokolle", "scanverlauf"],
     focus: "settings-panel-recentScanLogs",
@@ -999,8 +1064,74 @@ const QUALITY_METRIC_DEFAULT_WEIGHTS: Record<string, number> = {
   audiobook_chapters: 5,
 };
 
+function ScanLogDetailSection({
+  children,
+  count,
+  isExpandable,
+  summary = "",
+  title,
+}: {
+  children: ReactNode;
+  count: number;
+  isExpandable: boolean;
+  summary?: string;
+  title: string;
+}) {
+  const header = (
+    <>
+      <span className="scan-log-collapse-copy">
+        <strong>{title}</strong>
+        {summary ? <span className="scan-log-collapse-summary">{summary}</span> : null}
+      </span>
+      <span className="scan-log-collapse-meta">
+        <span className="badge">{count}</span>
+        {isExpandable ? <ChevronRight aria-hidden="true" className="nav-icon scan-log-collapse-icon" /> : null}
+      </span>
+    </>
+  );
+
+  if (!isExpandable) {
+    return (
+      <div className="scan-log-detail-section scan-log-detail-section-empty">
+        <div className="scan-log-collapse-toggle scan-log-collapse-toggle-static">{header}</div>
+      </div>
+    );
+  }
+
+  return (
+    <details className="scan-log-detail-section scan-log-collapsible-block">
+      <summary className="scan-log-collapse-toggle">{header}</summary>
+      {children}
+    </details>
+  );
+}
+
+
 export function LibrariesPage() {
+  const auth = useAuth();
+  const { notify } = useNotifications();
+  const notificationIdentity = identityGeneration();
+  function actionNotice(type: "success" | "error" | "warning" | "info", key: string, fallback: string, libraryId?: number) {
+    if (notificationIdentity !== identityGeneration()) return;
+    const library = libraries.find((item) => item.id === libraryId);
+    notify({
+      type,
+      message: t(`notifications.actions.${["ignoreSaved", "ignoreSaveFailed", "copied", "copyFailed"].includes(key) ? "integration" : "libraries"}.${key}`, { defaultValue: fallback }),
+      topicKey: `libraries:${key}:${libraryId ?? "settings"}`,
+      source: library
+        ? { area: "library", href: `/libraries/${library.id}`, label: library.name }
+        : { area: "settings", href: "/settings?section=libraries", label: t("settings.title", { defaultValue: "Settings" }) },
+    });
+  }
+
+  const canViewQualityProfiles = !auth.identity || auth.has("settings.quality.view");
+  const canViewResolutionCategories = !auth.identity || auth.has("settings.app.view") || canViewQualityProfiles;
+  const canEditResolutionCategories = !auth.identity || (auth.has("settings.app.view") && auth.has("settings.app.edit"));
+  const canViewGlobalAppSettings = !auth.identity || auth.has("settings.app.view");
+  const canEditAppSettings = !auth.identity || auth.has("settings.app.edit");
   const [searchParams, setSearchParams] = useSearchParams();
+  const initialLogsSection = useRef(searchParams.get("section"));
+  const requestedScanJobId = Number(searchParams.get("scan-job"));
   const { t, i18n } = useTranslation();
   const desktopBridge = getDesktopBridge();
   const desktopApp = isDesktopApp();
@@ -1031,8 +1162,16 @@ export function LibrariesPage() {
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfileDefinition[]>([]);
   const [qualityProfilesLoading, setQualityProfilesLoading] = useState(true);
   const [qualityProfilesError, setQualityProfilesError] = useState<string | null>(null);
+  const [activeQualityProfileTab, setActiveQualityProfileTab] = useState<QualityProfileTab>(() =>
+    qualityProfileTabFromSearchParams(
+      searchParams.get("section"),
+      searchParams.get("qualityTab"),
+      canViewQualityProfiles,
+      canViewResolutionCategories,
+    ) ?? "video",
+  );
   const [activeQualityProfileMediaType, setActiveQualityProfileMediaType] =
-    useState<QualityProfileMediaType>("video");
+    useState<QualityProfileMediaType>(() => activeQualityProfileTab === "resolutionCategories" ? "video" : activeQualityProfileTab);
   const [selectedQualityProfileId, setSelectedQualityProfileId] = useState<number | null>(null);
   const [qualityProfileDraft, setQualityProfileDraft] = useState<QualityProfileDefinition | null>(null);
   const [qualityProfileMessage, setQualityProfileMessage] = useState<string | null>(null);
@@ -1059,13 +1198,39 @@ export function LibrariesPage() {
   const [deletingLibraryIds, setDeletingLibraryIds] = useState<Record<number, boolean>>({});
   const [dashboardVisibilityPending, setDashboardVisibilityPending] = useState<Record<number, boolean>>({});
   const [historySourcePending, setHistorySourcePending] = useState<Record<number, boolean>>({});
-  const [activeSettingsPanelId, setActiveSettingsPanelId] = useState<SettingsPanelId>(() =>
-    settingsPanelFromSection(searchParams.get("section"))
-      ?? getActiveSettingsPanel("configuredLibraries"),
-  );
+  const [activeSettingsPanelId, setActiveSettingsPanelId] = useState<SettingsPanelId>(() => {
+    const requested = settingsPanelFromSection(searchParams.get("section"));
+    const initial = requested ?? getActiveSettingsPanel("configuredLibraries");
+    return desktopApp && initial === "accounts" ? "configuredLibraries" : initial;
+  });
+  const { trackSave } = useAutosaveNotifications({
+    scopeKey: `settings:${activeSettingsPanelId}`,
+    topicKey: `settings-autosave:${activeSettingsPanelId}`,
+    source: { area: "settings", href: `/settings?section=${settingsSectionForPanel(activeSettingsPanelId)}`, label: t("settings.title", { defaultValue: "Settings" }) },
+    successMessage: t("notifications.actions.libraries.autosaveSaved", { defaultValue: "Settings saved." }),
+    errorMessage: t("notifications.actions.libraries.autosaveFailed", { defaultValue: "Could not save settings." }),
+    partialMessage: t("notifications.actions.libraries.autosavePartial", { defaultValue: "Some settings could not be saved." }),
+  });
+  const [accountsOverviewResetKey, setAccountsOverviewResetKey] = useState(0);
   const [settingsSearchQuery, setSettingsSearchQuery] = useState("");
   useEffect(() => {
-    const requestedPanel = settingsPanelFromSection(searchParams.get("section"));
+    if (["resolution-categories", "resolutionCategories"].includes(searchParams.get("section") ?? "")) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set("section", "quality-profiles");
+      nextParams.set("qualityTab", "resolution-categories");
+      setSearchParams(nextParams, { replace: true });
+    }
+    const parsedPanel = settingsPanelFromSection(searchParams.get("section"));
+    if (desktopApp && parsedPanel === "accounts") {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set("section", "libraries");
+      nextParams.delete("account");
+      nextParams.delete("settingsFocus");
+      setActiveSettingsPanelId(saveActiveSettingsPanel("configuredLibraries"));
+      setSearchParams(nextParams, { replace: true });
+      return;
+    }
+    const requestedPanel = parsedPanel;
     if (requestedPanel) {
       setActiveSettingsPanelId((current) => (
         current === requestedPanel ? current : saveActiveSettingsPanel(requestedPanel)
@@ -1075,10 +1240,36 @@ export function LibrariesPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("section", settingsSectionForPanel(activeSettingsPanelId));
     setSearchParams(nextParams, { replace: true });
-  }, [activeSettingsPanelId, searchParams, setSearchParams]);
+  }, [activeSettingsPanelId, desktopApp, searchParams, setSearchParams]);
+  useEffect(() => {
+    const nextTab = qualityProfileTabFromSearchParams(
+      searchParams.get("section"),
+      searchParams.get("qualityTab"),
+      canViewQualityProfiles,
+      canViewResolutionCategories,
+    );
+    if (!nextTab) return;
+    setActiveQualityProfileTab((current) => current === nextTab ? current : nextTab);
+    if (nextTab !== "resolutionCategories") {
+      setActiveQualityProfileMediaType((current) => current === nextTab ? current : nextTab);
+    }
+  }, [canViewQualityProfiles, canViewResolutionCategories, searchParams]);
   const [isSettingsNavCollapsed, setIsSettingsNavCollapsed] = useState(() => getSettingsNavCollapsed());
   const [isSettingsMobileMenuOpen, setIsSettingsMobileMenuOpen] = useState(false);
   const [recentScanJobs, setRecentScanJobs] = useState<RecentScanJob[]>([]);
+  const [scanPendingDeletion, setScanPendingDeletion] = useState<RecentScanJob | null>(null);
+  const [isDeletingScan, setIsDeletingScan] = useState(false);
+  const [deleteScanError, setDeleteScanError] = useState(false);
+  const deleteScanDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteScanTriggerRef = useRef<HTMLButtonElement>(null);
+  const recentScanCursor = useRef<RecentScanJob | undefined>(undefined);
+  const deletedScanKeys = useRef(new Map<number, string>());
+  useLayoutEffect(() => {
+    const dialog = deleteScanDialogRef.current;
+    if (!scanPendingDeletion || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [scanPendingDeletion]);
   const [isLoadingRecentScanJobs, setIsLoadingRecentScanJobs] = useState(true);
   const [recentScanJobsError, setRecentScanJobsError] = useState<string | null>(null);
   const [hasMoreRecentScanJobs, setHasMoreRecentScanJobs] = useState(false);
@@ -1137,13 +1328,15 @@ export function LibrariesPage() {
   );
   const [historyStorage, setHistoryStorage] = useState<HistoryStorage | null>(null);
   const [historyReconstruction, setHistoryReconstruction] = useState<HistoryReconstructionStatus | null>(null);
+  const [historyReconstructionStatusError, setHistoryReconstructionStatusError] = useState(false);
+  const [lastHistoryReconstructionStatusUpdate, setLastHistoryReconstructionStatusUpdate] = useState<number | null>(null);
+  const [isRetryingHistoryReconstructionStatus, setIsRetryingHistoryReconstructionStatus] = useState(false);
   const [historyStorageError, setHistoryStorageError] = useState<string | null>(null);
   const [isLoadingHistoryStorage, setIsLoadingHistoryStorage] = useState(true);
   const [resolutionCategoryDrafts, setResolutionCategoryDrafts] = useState<ResolutionCategoryDraft[]>([]);
+  const [editingResolutionCategoryId, setEditingResolutionCategoryId] = useState<string | null>(null);
   const [featureFlagsStatus, setFeatureFlagsStatus] = useState<string | null>(null);
   const [scanPerformanceStatus, setScanPerformanceStatus] = useState<string | null>(null);
-  const [historyRetentionStatus, setHistoryRetentionStatus] = useState<string | null>(null);
-  const [historyRetentionStatusTone, setHistoryRetentionStatusTone] = useState<"success" | "error">("error");
   const [resolutionCategoriesStatus, setResolutionCategoriesStatus] = useState<string | null>(null);
   const [patternRecognitionStatus, setPatternRecognitionStatus] = useState<string | null>(null);
   const [isSavingFeatureFlags, setIsSavingFeatureFlags] = useState(false);
@@ -1152,6 +1345,9 @@ export function LibrariesPage() {
   const [isSavingResolutionCategories, setIsSavingResolutionCategories] = useState(false);
   const [isSavingPatternRecognition, setIsSavingPatternRecognition] = useState(false);
   const ignorePatternsSaveTimer = useRef<number | null>(null);
+  const pendingLibrarySaves = useRef<Record<number, () => void>>({});
+  const pendingAliasSaves = useRef<Record<string, () => void>>({});
+  const pendingIgnoreSave = useRef<(() => void) | null>(null);
   const copiedScanDiagnosticResetTimer = useRef<number | null>(null);
   const scanWorkerCountInputRef = useRef("4");
   const parallelScanJobsInputRef = useRef("2");
@@ -1173,6 +1369,15 @@ export function LibrariesPage() {
   const appHistoryRetention = appSettings.history_retention ?? DEFAULT_HISTORY_RETENTION;
   const { preference: themePref, setPreference: setThemePref } = useTheme();
   const { activeJobs, hasActiveJobs, refresh, trackJob } = useScanJobs();
+  const canEditLibraryConnectorSettings = !auth.identity || auth.identity.owner;
+  const canReconstructHistory = !auth.identity || auth.identity.owner || (
+    auth.identity.policy.mode === "future"
+      ? auth.identity.policy.shared.includes("library.read") && auth.identity.policy.shared.includes("library.scan")
+      : Object.values(auth.identity.policy.libraries).some((actions) =>
+          actions.includes("library.read") && actions.includes("library.scan"),
+        )
+  );
+  const hasReconstructionScanConflict = activeJobs.some(job => !auth.identity || auth.has("library.scan", job.library_id));
   const hadActiveJobsRef = useRef(hasActiveJobs);
   const hadActiveHistoryReconstructionRef = useRef(false);
   const isHistoryReconstructionActive =
@@ -1186,7 +1391,8 @@ export function LibrariesPage() {
       SETTINGS_NAV_ITEMS.map((item) => [item.id, t(item.labelKey)]),
     );
     return SETTINGS_SEARCH_TARGET_DEFINITIONS.filter((definition) => (
-      (releaseVisibility.federation || !["transcoding-tab-members", "transcoding-federation"].includes(definition.id))
+      (!desktopApp || definition.panel !== "accounts")
+      && (releaseVisibility.federation || !["transcoding-tab-members", "transcoding-federation"].includes(definition.id))
       && (releaseVisibility.automationRules || definition.id !== "transcoding-tab-rules")
     )).map((definition) => ({
       id: definition.id,
@@ -1196,13 +1402,24 @@ export function LibrariesPage() {
       aliases: definition.aliases,
       focus: definition.focus,
     }));
-  }, [i18n.resolvedLanguage, t]);
+  }, [desktopApp, i18n.resolvedLanguage, t]);
   const settingsSearchMatches = useMemo(
     () => rankSettingsSearchTargets(settingsSearchTargets, normalizedSettingsSearchQuery, activeSettingsPanelId),
     [activeSettingsPanelId, normalizedSettingsSearchQuery, settingsSearchTargets],
   );
   const focusedSettingsSearchTarget = searchParams.get("settingsFocus");
-  const visibleSettingsNavigationGroups = SETTINGS_NAV_GROUPS;
+  const panelRights: Partial<Record<SettingsPanelId, string>> = { jellyfin: "connector.view", qualityProfiles: "settings.quality.view", compatibilityProfiles: "settings.hardware.view", appSettings: "settings.app.view", patternRecognition: "settings.app.view", historyRetention: "settings.app.view", transcodingPresets: "settings.presets.view", transcoding: "settings.app.view" };
+  const visibleSettingsNavigationGroups = SETTINGS_NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => {
+      if (desktopApp && item.id === "accounts") return false;
+      if (!auth.identity || auth.identity.owner || item.id === "accounts") return true;
+      if (item.id === "appSettings" && (auth.identity.kind === "account" || auth.identity.kind === "guest")) return true;
+      if (item.id === "qualityProfiles") return canViewQualityProfiles || auth.has("settings.app.view");
+      const requiredPermission = panelRights[item.id];
+      return !requiredPermission || auth.has(requiredPermission);
+    }),
+  })).filter((group) => group.items.length);
   const targetLibraryId = Number(searchParams.get("library") || 0);
   const focusedSettingsControl = searchParams.get("focus");
 
@@ -1252,6 +1469,9 @@ export function LibrariesPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("section", nextSection);
     nextParams.set("settingsFocus", nextFocus);
+    if (bestMatch.target.id === "settings-panel-resolution-categories") {
+      nextParams.set("qualityTab", "resolution-categories");
+    }
     if (bestMatch.target.panel !== "configuredLibraries") {
       nextParams.delete("library");
       nextParams.delete("focus");
@@ -1364,6 +1584,7 @@ export function LibrariesPage() {
     setHistoryRetentionInputs(nextHistoryRetentionInputs);
     persistedResolutionCategories.current = normalizeResolutionCategories(updated.resolution_categories);
     setResolutionCategoryDrafts(cloneResolutionCategoryDrafts(persistedResolutionCategories.current));
+    setEditingResolutionCategoryId(null);
     setPatternRecognitionInputs(normalizePatternRecognitionInputs(updated.pattern_recognition));
     setDuplicateDurationToleranceInput(
       String(normalizePatternRecognitionInputs(updated.pattern_recognition).duplicate_matching.duration_tolerance_seconds),
@@ -1373,25 +1594,27 @@ export function LibrariesPage() {
 
   async function updateInterfaceLanguage(nextLanguage: SupportedInterfaceLanguage) {
     await i18n.changeLanguage(nextLanguage);
+    if (auth.identity?.kind === "guest") return;
     try {
-      const updated = await api.updateAppSettings({
+      const updated = await trackSave(api.updateAppSettings({
         ui_preferences: { interface_language: nextLanguage },
-      });
+      }));
       applyUpdatedAppSettingsState(updated);
     } catch {
-      // Keep the local language preference even if the backend sync fails.
+
     }
   }
 
   async function updateColorTheme(nextTheme: ThemePreference) {
     setThemePref(nextTheme);
+    if (auth.identity?.kind === "guest") return;
     try {
-      const updated = await api.updateAppSettings({
+      const updated = await trackSave(api.updateAppSettings({
         ui_preferences: { color_theme: nextTheme },
-      });
+      }));
       applyUpdatedAppSettingsState(updated);
     } catch {
-      // Keep the local theme preference even if the backend sync fails.
+
     }
   }
 
@@ -1423,11 +1646,27 @@ export function LibrariesPage() {
       .historyReconstructionStatus()
       .then((payload) => {
         setHistoryReconstruction(payload);
+        setHistoryReconstructionStatusError(false);
+        setLastHistoryReconstructionStatusUpdate(Date.now());
         return payload;
       })
       .catch((reason: Error) => {
+        setHistoryReconstructionStatusError(true);
         throw reason;
       });
+  };
+
+  const retryHistoryReconstructionStatus = async () => {
+    if (isRetryingHistoryReconstructionStatus) return;
+    setIsRetryingHistoryReconstructionStatus(true);
+    try {
+      await refreshHistoryReconstructionStatus();
+      historyReconstructionLoadedRef.current = true;
+    } catch {
+      historyReconstructionLoadedRef.current = false;
+    } finally {
+      setIsRetryingHistoryReconstructionStatus(false);
+    }
   };
 
   const refreshRecentScanJobs = (showLoading = false) => {
@@ -1437,7 +1676,8 @@ export function LibrariesPage() {
     return api
       .recentScanJobs({ sinceHours: 24, limit: 200 })
       .then((payload) => {
-        setRecentScanJobs(payload.items);
+        recentScanCursor.current = payload.items.at(-1);
+        setRecentScanJobs(payload.items.filter((job) => deletedScanKeys.current.get(job.id) !== job.finished_at));
         setHasMoreRecentScanJobs(payload.items.length > 0);
         setRecentScanJobsError(null);
         return payload;
@@ -1454,11 +1694,11 @@ export function LibrariesPage() {
   };
 
   async function loadMoreRecentScanJobs() {
-    if (isLoadingMoreRecentScanJobs || recentScanJobs.length === 0) {
+    if (isLoadingMoreRecentScanJobs) {
       return;
     }
-    const lastJob = recentScanJobs[recentScanJobs.length - 1];
-    if (!lastJob.finished_at) {
+    const lastJob = recentScanCursor.current;
+    if (!lastJob?.finished_at) {
       return;
     }
     setIsLoadingMoreRecentScanJobs(true);
@@ -1468,13 +1708,51 @@ export function LibrariesPage() {
         beforeFinishedAt: lastJob.finished_at,
         beforeId: lastJob.id,
       });
-      setRecentScanJobs((current) => [...current, ...payload.items]);
+      if (recentScanCursor.current !== lastJob) return;
+      recentScanCursor.current = payload.items.at(-1) ?? lastJob;
+      setRecentScanJobs((current) => [
+        ...current,
+        ...payload.items.filter((job) => deletedScanKeys.current.get(job.id) !== job.finished_at),
+      ]);
       setHasMoreRecentScanJobs(payload.has_more);
       setRecentScanJobsError(null);
     } catch (reason) {
       setRecentScanJobsError((reason as Error).message);
     } finally {
       setIsLoadingMoreRecentScanJobs(false);
+    }
+  }
+
+  function cancelDeleteScan() {
+    if (isDeletingScan) return;
+    deleteScanDialogRef.current?.close();
+    setScanPendingDeletion(null);
+    deleteScanTriggerRef.current?.focus();
+  }
+
+  async function confirmDeleteScan() {
+    const job = scanPendingDeletion;
+    if (!job?.finished_at || isDeletingScan) return;
+    setIsDeletingScan(true);
+    setDeleteScanError(false);
+    try {
+      await api.deleteScanJob(job.id, job.finished_at);
+      if (notificationIdentity !== identityGeneration()) return;
+      deletedScanKeys.current.set(job.id, job.finished_at);
+      setExpandedScanJobIds((current) => ({ ...current, [job.id]: false }));
+      setScanJobDetails(({ [job.id]: obsolete, ...remaining }) => remaining);
+      setRecentScanJobs((current) => current.filter((item) => item.id !== job.id || item.finished_at !== job.finished_at));
+      setScanPendingDeletion(null);
+      notify({
+        type: "success",
+        message: t("scanLogs.deleteSuccess"),
+        topicKey: "scan-logs:delete",
+        source: { area: "library", href: `/libraries/${job.library_id}`, label: job.library_name ?? t("scanLogs.unknownLibrary") },
+      });
+    } catch {
+      setDeleteScanError(true);
+    } finally {
+      setIsDeletingScan(false);
     }
   }
 
@@ -1514,10 +1792,11 @@ export function LibrariesPage() {
         media_type: mediaType,
         profile: source ? cloneQualityProfile(source.profile) : cloneQualityProfile(DEFAULT_QUALITY_PROFILE),
       });
-      await refreshQualityProfiles(false);
+      await refreshQualityProfiles(false).catch(() => { actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."); });
       selectQualityProfile(created);
+      actionNotice("success", "profileCreated", "Quality profile created.");
     } catch (reason) {
-      setQualityProfileMessage((reason as Error).message);
+      actionNotice("error", "profileFailed", "Could not update the quality profile.");
     } finally {
       setQualityProfileSaving(false);
     }
@@ -1535,13 +1814,13 @@ export function LibrariesPage() {
         profile: qualityProfileDraft.profile,
         is_default: qualityProfileDraft.is_default,
       });
-      await refreshQualityProfiles(false);
+      await refreshQualityProfiles(false).catch(() => { actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."); });
       selectQualityProfile(updated);
-      setQualityProfileMessage(t("libraries.qualityProfiles.saved"));
+      actionNotice("success", "profileSaved", "Quality profile saved.");
       setIsRenamingQualityProfile(false);
-      void refreshLibraries(false, true).catch(() => undefined);
+      void refreshLibraries(false, true).catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."));
     } catch (reason) {
-      setQualityProfileMessage((reason as Error).message);
+      actionNotice("error", "profileFailed", "Could not update the quality profile.");
     } finally {
       setQualityProfileSaving(false);
     }
@@ -1555,10 +1834,11 @@ export function LibrariesPage() {
     setQualityProfileMessage(null);
     try {
       await api.deleteQualityProfile(profile.id);
-      await refreshQualityProfiles(false);
-      void refreshLibraries(false, true).catch(() => undefined);
+      actionNotice("success", "profileDeleted", "Quality profile deleted.");
+      await refreshQualityProfiles(false).catch(() => { actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."); });
+      void refreshLibraries(false, true).catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."));
     } catch (reason) {
-      setQualityProfileMessage((reason as Error).message);
+      actionNotice("error", "profileFailed", "Could not update the quality profile.");
     } finally {
       setQualityProfileSaving(false);
     }
@@ -1576,10 +1856,11 @@ export function LibrariesPage() {
         media_type: profile.media_type,
         profile: cloneQualityProfile(profile.profile),
       });
-      await refreshQualityProfiles(false);
+      await refreshQualityProfiles(false).catch(() => { actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."); });
       selectQualityProfile(created);
+      actionNotice("success", "profileCreated", "Quality profile created.");
     } catch (reason) {
-      setQualityProfileMessage((reason as Error).message);
+      actionNotice("error", "profileFailed", "Could not update the quality profile.");
     } finally {
       setQualityProfileSaving(false);
     }
@@ -1597,27 +1878,36 @@ export function LibrariesPage() {
         profile: profile.profile,
         is_default: true,
       });
-      await refreshQualityProfiles(false);
+      await refreshQualityProfiles(false).catch(() => { actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."); });
       selectQualityProfile(updated);
-      void refreshLibraries(false, true).catch(() => undefined);
+      actionNotice("success", "profileSaved", "Quality profile saved.");
+      void refreshLibraries(false, true).catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."));
     } catch (reason) {
-      setQualityProfileMessage((reason as Error).message);
+      actionNotice("error", "profileFailed", "Could not update the quality profile.");
     } finally {
       setQualityProfileSaving(false);
     }
   }
 
   async function reconstructHistory() {
-    if (isHistoryReconstructionActive || hasActiveJobs) {
+    if (!canReconstructHistory || isHistoryReconstructionActive || hasReconstructionScanConflict) {
       return;
     }
-    setHistoryRetentionStatus(null);
     try {
       const status = await api.reconstructHistory();
       setHistoryReconstruction(status);
-    } catch (reason) {
-      setHistoryRetentionStatusTone("error");
-      setHistoryRetentionStatus((reason as Error).message);
+      trackExplicitJobStart({ kind: "history_reconstruction", status });
+    } catch {
+      notify({
+        type: "error",
+        message: t("libraries.historyRetention.reconstructFailed"),
+        topicKey: "history-reconstruction-start:all",
+        source: {
+          area: "settings",
+          href: "/settings?section=logs&settingsFocus=settings-panel-historyRetention",
+          label: t("libraries.historyRetention.title"),
+        },
+      });
     }
   }
 
@@ -1693,14 +1983,14 @@ export function LibrariesPage() {
   }, [activeSettingsPanelId, jellyfinLibrariesLoaded, loadJellyfinLibraries]);
 
   useEffect(() => {
-    if (activeSettingsPanelId !== "qualityProfiles" || qualityProfilesLoadedRef.current) {
+    if (activeSettingsPanelId !== "qualityProfiles" || !canViewQualityProfiles || qualityProfilesLoadedRef.current) {
       return;
     }
     qualityProfilesLoadedRef.current = true;
     void refreshQualityProfiles(true).catch(() => {
       qualityProfilesLoadedRef.current = false;
     });
-  }, [activeSettingsPanelId]);
+  }, [activeSettingsPanelId, canViewQualityProfiles]);
 
   useEffect(() => {
     if (!isRenamingQualityProfile) {
@@ -1718,7 +2008,7 @@ export function LibrariesPage() {
   }, [libraries.length, librariesLoaded]);
 
   useEffect(() => {
-    if (activeSettingsPanelId !== "recentScanLogs" || recentScanJobsLoadedRef.current) {
+    if (activeSettingsPanelId !== "logs" || (auth.identity && !hasLibraryPermission(auth.identity, "library.read")) || recentScanJobsLoadedRef.current) {
       return;
     }
     recentScanJobsLoadedRef.current = true;
@@ -1728,7 +2018,7 @@ export function LibrariesPage() {
   }, [activeSettingsPanelId]);
 
   useEffect(() => {
-    if (activeSettingsPanelId !== "historyRetention" || historyStorageLoadedRef.current) {
+    if (activeSettingsPanelId !== "logs" || (auth.identity && !auth.has("settings.app.view")) || historyStorageLoadedRef.current) {
       return;
     }
     historyStorageLoadedRef.current = true;
@@ -1738,7 +2028,7 @@ export function LibrariesPage() {
   }, [activeSettingsPanelId]);
 
   useEffect(() => {
-    if (activeSettingsPanelId !== "historyRetention" || historyReconstructionLoadedRef.current) {
+    if (activeSettingsPanelId !== "logs" || (auth.identity && !auth.has("settings.app.view")) || historyReconstructionLoadedRef.current) {
       return;
     }
     historyReconstructionLoadedRef.current = true;
@@ -1770,16 +2060,11 @@ export function LibrariesPage() {
     if (hadActiveHistoryReconstructionRef.current && !isHistoryReconstructionActive) {
       if (historyReconstruction.status === "completed" && historyReconstruction.result) {
         void refreshHistoryStorage().catch(() => undefined);
-        setHistoryRetentionStatusTone("success");
-        setHistoryRetentionStatus(formatHistoryReconstructionStatus(historyReconstruction.result));
-      } else if (historyReconstruction.status === "failed") {
-        setHistoryRetentionStatusTone("error");
-        setHistoryRetentionStatus(historyReconstruction.error ?? t("libraries.historyRetention.reconstructFailed"));
       }
     }
 
     hadActiveHistoryReconstructionRef.current = isHistoryReconstructionActive;
-  }, [historyReconstruction, isHistoryReconstructionActive, t]);
+  }, [historyReconstruction, isHistoryReconstructionActive]);
 
   useEffect(() => {
     setForm((current) =>
@@ -2006,6 +2291,7 @@ export function LibrariesPage() {
       String(normalizedPatternRecognition.duplicate_matching.duration_tolerance_seconds),
     );
     setResolutionCategoryDrafts(cloneResolutionCategoryDrafts(persistedResolution));
+    setEditingResolutionCategoryId(null);
     setHideAutomaticUpdateReminders(appSettings.feature_flags.hide_automatic_update_reminders === true);
     setShowAnalyzedFilesCsvExport(appSettings.feature_flags.show_analyzed_files_csv_export);
     setShowFullWidthAppShell(appSettings.feature_flags.show_full_width_app_shell);
@@ -2024,19 +2310,20 @@ export function LibrariesPage() {
     setComparisonScatterPointLimitInput(comparisonScatterPointLimitInputRef.current);
   }, [appScanPerformance, appSettings, appSettingsLoaded]);
 
-  useEffect(() => {
-    return () => {
-      for (const timer of Object.values(autoSaveTimers.current)) {
-        window.clearTimeout(timer);
-      }
-      for (const timer of Object.values(libraryRootAliasSaveTimers.current)) {
-        window.clearTimeout(timer);
-      }
-      if (ignorePatternsSaveTimer.current) {
-        window.clearTimeout(ignorePatternsSaveTimer.current);
-      }
-    };
-  }, []);
+  useLayoutEffect(() => () => {
+    if (notificationIdentity !== identityGeneration()) {
+      for (const timer of Object.values(autoSaveTimers.current)) window.clearTimeout(timer);
+      for (const timer of Object.values(libraryRootAliasSaveTimers.current)) window.clearTimeout(timer);
+      if (ignorePatternsSaveTimer.current) window.clearTimeout(ignorePatternsSaveTimer.current);
+      pendingLibrarySaves.current = {};
+      pendingAliasSaves.current = {};
+      pendingIgnoreSave.current = null;
+      return;
+    }
+    for (const save of Object.values(pendingLibrarySaves.current)) save();
+    for (const save of Object.values(pendingAliasSaves.current)) save();
+    pendingIgnoreSave.current?.();
+  }, [activeSettingsPanelId]);
 
   const hasOpenLibraryDialog = isCreateLibraryDialogOpen || Boolean(pathDialogForm) || Boolean(libraryPendingDeletion);
 
@@ -2115,11 +2402,11 @@ export function LibrariesPage() {
       if (selectedJellyfinLibraryId !== null) {
         try {
           await api.updateJellyfinLibraryLink(selectedJellyfinLibraryId, created.id);
-          await loadJellyfinLibraries(true);
+          await loadJellyfinLibraries(true).catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed.", created.id));
         } catch (reason) {
           setSelectedJellyfinLibraryId(null);
           setForm(createEmptyForm(desktopApp));
-          setSubmitError(t("jellyfin.libraryCreatedLinkFailed", { message: (reason as Error).message }));
+          actionNotice("warning", "createdLinkFailed", "Library created, but the connector link could not be updated.", created.id);
           return;
         }
       }
@@ -2129,8 +2416,9 @@ export function LibrariesPage() {
       setSubmitError(null);
       setSelectedJellyfinLibraryId(null);
       setIsCreateLibraryDialogOpen(false);
+      actionNotice("success", "created", "Library created.", created.id);
     } catch (reason) {
-      setSubmitError((reason as Error).message);
+      actionNotice("error", "createFailed", "Could not create the library.");
     } finally {
       setSubmitting(false);
     }
@@ -2257,8 +2545,9 @@ export function LibrariesPage() {
       setPathDialogForm(null);
       setPathDialogError(null);
       setLibraryMessages((messages) => ({ ...messages, [updated.id]: null }));
+      actionNotice("success", "rootsSaved", "Library paths saved.", updated.id);
     } catch (reason) {
-      setPathDialogError((reason as Error).message);
+      actionNotice("error", "rootsFailed", "Could not save library paths.", pathDialogForm.libraryId);
     } finally {
       setIsSavingPathDialog(false);
     }
@@ -2308,14 +2597,17 @@ export function LibrariesPage() {
       window.clearTimeout(autoSaveTimers.current[libraryId]);
     }
 
-    autoSaveTimers.current[libraryId] = window.setTimeout(async () => {
+    const save = async () => {
+      window.clearTimeout(autoSaveTimers.current[libraryId]);
+      delete autoSaveTimers.current[libraryId];
+      delete pendingLibrarySaves.current[libraryId];
       try {
-        const updated = await api.updateLibrarySettings(libraryId, {
+        const updated = await trackSave(api.updateLibrarySettings(libraryId, {
           scan_mode: next.scan_mode,
           duplicate_detection_mode: next.duplicate_detection_mode,
           scan_config: buildScanConfig(next),
           quality_profile_id: next.quality_profile_id,
-        });
+        }));
         upsertLibrary(updated);
         setSettingsForms((forms) => ({
           ...forms,
@@ -2323,11 +2615,11 @@ export function LibrariesPage() {
         }));
         setLibraryMessages((messages) => ({ ...messages, [libraryId]: null }));
       } catch (reason) {
-        setLibraryMessages((messages) => ({ ...messages, [libraryId]: (reason as Error).message }));
-      } finally {
-        delete autoSaveTimers.current[libraryId];
+        // trackSave reports the failure.
       }
-    }, 450);
+    };
+    pendingLibrarySaves.current[libraryId] = () => { void save(); };
+    autoSaveTimers.current[libraryId] = window.setTimeout(save, 450);
   }
 
   function updateLibraryQualityProfile(
@@ -2373,19 +2665,19 @@ export function LibrariesPage() {
 
     window.clearTimeout(autoSaveTimers.current[libraryId]);
     delete autoSaveTimers.current[libraryId];
+    delete pendingLibrarySaves.current[libraryId];
     try {
-      const updated = await api.updateLibrarySettings(libraryId, {
+      const updated = await trackSave(api.updateLibrarySettings(libraryId, {
         scan_mode: current.scan_mode,
         duplicate_detection_mode: current.duplicate_detection_mode,
         scan_config: buildScanConfig(current),
         quality_profile_id: current.quality_profile_id,
-      });
+      }));
       upsertLibrary(updated);
       return null;
     } catch (reason) {
-      const message = (reason as Error).message;
-      setLibraryMessages((messages) => ({ ...messages, [libraryId]: message }));
-      return message;
+
+      return "settings failed";
     }
   }
 
@@ -2398,12 +2690,13 @@ export function LibrariesPage() {
     try {
       const job = await api.scanLibrary(libraryId, scanType);
       trackJob(job);
+      trackExplicitJobStart({ kind: "scan", job });
+      actionNotice("info", "scanRequested", "Scan requested.", libraryId);
       setLibraryMessages((messages) => ({ ...messages, [libraryId]: null }));
       return null;
     } catch (reason) {
-      const message = (reason as Error).message;
-      setLibraryMessages((messages) => ({ ...messages, [libraryId]: message }));
-      return message;
+      actionNotice("error", "scanFailed", "Could not request the scan.", libraryId);
+      return "scan failed";
     }
   }
 
@@ -2418,7 +2711,7 @@ export function LibrariesPage() {
 
     setIsRunningFullScanAll(true);
     try {
-      for (const library of libraries) {
+      for (const library of libraries.filter(item => !auth.identity || auth.has("library.scan", item.id))) {
         await requestLibraryScan(library.id, "full");
       }
     } finally {
@@ -2437,20 +2730,26 @@ export function LibrariesPage() {
       const connections = await api.connectors();
       const enabledConnections = connections.filter((connection) => connection.enabled);
       if (!enabledConnections.length) {
-        setConnectorSyncFeedback(t("connectors.empty"));
+        actionNotice("info", "noConnections", "No enabled connectors to sync.");
         return;
       }
 
       const results = await Promise.allSettled(
         enabledConnections.map((connection) => api.syncConnector(connection.id)),
       );
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled" && result.value.accepted) {
+          const connection = enabledConnections[index];
+          trackExplicitJobStart({ kind: "connector_sync", connectionId: connection.id, connectionName: connection.name, jobId: result.value.job_id });
+        }
+      });
       const failedResult = results.find((result) => result.status === "rejected");
       if (failedResult?.status === "rejected") {
         throw failedResult.reason;
       }
-      setConnectorSyncFeedback(t("connectors.syncQueued"));
+      actionNotice("info", "syncRequested", "Connector sync requested.");
     } catch (reason) {
-      setConnectorSyncFeedback((reason as Error).message);
+      actionNotice("error", "syncFailed", "Some connector sync requests could not be sent.");
     } finally {
       setIsSyncingConnectors(false);
     }
@@ -2466,15 +2765,15 @@ export function LibrariesPage() {
     upsertLibrary({ ...library, show_on_dashboard: nextShowOnDashboard });
 
     try {
-      const updated = await api.updateLibrarySettings(library.id, {
+      const updated = await trackSave(api.updateLibrarySettings(library.id, {
         show_on_dashboard: nextShowOnDashboard,
-      });
+      }));
       upsertLibrary(updated);
       setLibraryMessages((messages) => ({ ...messages, [library.id]: null }));
-      await loadDashboard(true);
+      await loadDashboard(true).catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed.", library.id));
     } catch (reason) {
       upsertLibrary(library);
-      setLibraryMessages((messages) => ({ ...messages, [library.id]: (reason as Error).message }));
+
     } finally {
       setDashboardVisibilityPending((current) => {
         const next = { ...current };
@@ -2485,14 +2784,15 @@ export function LibrariesPage() {
   }
 
   async function updateLibraryHistorySource(library: LibrarySummary, source: HistoryAddedDateSource) {
+    if (!canEditLibraryConnectorSettings) return;
     if (historySourcePending[library.id] || source === library.history_added_date_source) return;
     setHistorySourcePending((current) => ({ ...current, [library.id]: true }));
     try {
-      const updated = await api.updateLibrarySettings(library.id, { history_added_date_source: source });
+      const updated = await trackSave(api.updateLibrarySettings(library.id, { history_added_date_source: source }));
       upsertLibrary(updated);
       setLibraryMessages((messages) => ({ ...messages, [library.id]: null }));
     } catch (reason) {
-      setLibraryMessages((messages) => ({ ...messages, [library.id]: (reason as Error).message }));
+
     } finally {
       setHistorySourcePending((current) => {
         const next = { ...current };
@@ -2510,13 +2810,13 @@ export function LibrariesPage() {
     const aliasKey = libraryRootAliasKey(library.id, rootId);
     setLibraryRootAliasPending((pending) => ({ ...pending, [aliasKey]: true }));
     try {
-      const updated = await api.updateLibrarySettings(library.id, {
+      const updated = await trackSave(api.updateLibrarySettings(library.id, {
         roots: roots.map((root) => ({
           id: root.id,
           path: root.path,
           display_name: root.id === rootId ? normalized : root.display_name,
         })),
-      });
+      }));
       upsertLibrary(updated);
       setLibraryMessages((messages) => ({ ...messages, [library.id]: null }));
       setLibraryRootAliasDrafts((drafts) => {
@@ -2525,7 +2825,7 @@ export function LibrariesPage() {
         return next;
       });
     } catch (reason) {
-      setLibraryMessages((messages) => ({ ...messages, [library.id]: (reason as Error).message }));
+
     } finally {
       setLibraryRootAliasPending((pending) => {
         const next = { ...pending };
@@ -2541,6 +2841,7 @@ export function LibrariesPage() {
     if (existingTimer) {
       window.clearTimeout(existingTimer);
       delete libraryRootAliasSaveTimers.current[aliasKey];
+      delete pendingAliasSaves.current[aliasKey];
     }
 
     const normalized = displayName.trim();
@@ -2558,6 +2859,7 @@ export function LibrariesPage() {
     if (existingTimer) {
       window.clearTimeout(existingTimer);
       delete libraryRootAliasSaveTimers.current[aliasKey];
+      delete pendingAliasSaves.current[aliasKey];
     }
 
     const normalized = displayName.trim();
@@ -2566,21 +2868,26 @@ export function LibrariesPage() {
       return;
     }
 
-    libraryRootAliasSaveTimers.current[aliasKey] = window.setTimeout(() => {
+    const save = () => {
+      window.clearTimeout(libraryRootAliasSaveTimers.current[aliasKey]);
       delete libraryRootAliasSaveTimers.current[aliasKey];
+      delete pendingAliasSaves.current[aliasKey];
       flushLibraryRootAliasSave(library, rootId, displayName);
-    }, 450);
+    };
+    pendingAliasSaves.current[aliasKey] = save;
+    libraryRootAliasSaveTimers.current[aliasKey] = window.setTimeout(save, 450);
   }
 
   async function updatePreferredConnector(library: LibrarySummary, connectionId: number | null) {
+    if (!canEditLibraryConnectorSettings) return;
     try {
-      const updated = await api.updateLibrarySettings(library.id, {
+      const updated = await trackSave(api.updateLibrarySettings(library.id, {
         preferred_connector_connection_id: connectionId,
-      });
+      }));
       upsertLibrary(updated);
       setLibraryMessages((messages) => ({ ...messages, [library.id]: null }));
     } catch (reason) {
-      setLibraryMessages((messages) => ({ ...messages, [library.id]: (reason as Error).message }));
+
     }
   }
 
@@ -2651,8 +2958,9 @@ export function LibrariesPage() {
       upsertLibrary(updated);
       stopEditingLibraryIdentity(library.id);
       setLibraryMessages((messages) => ({ ...messages, [library.id]: null }));
+      actionNotice("success", "identitySaved", "Library details saved.", library.id);
     } catch (reason) {
-      setLibraryMessages((messages) => ({ ...messages, [library.id]: (reason as Error).message }));
+      actionNotice("error", "settingsFailed", "Could not save library settings.", library.id);
     } finally {
       setLibraryIdentityPending((current) => {
         const next = { ...current };
@@ -2698,9 +3006,10 @@ export function LibrariesPage() {
       stopEditingLibraryIdentity(libraryId);
       setLibraryPendingDeletion((current) => (current?.id === libraryId ? null : current));
       setDeleteConfirmationInput("");
-      await refresh();
+      actionNotice("success", "deleted", "Library deleted.");
+      await refresh().catch(() => actionNotice("warning", "refreshFailed", "Saved, but the view could not be refreshed."));
     } catch (reason) {
-      setLibraryMessages((messages) => ({ ...messages, [libraryId]: (reason as Error).message }));
+      actionNotice("error", "deleteFailed", "Could not delete the library.", libraryId);
     } finally {
       setDeletingLibraryIds((current) => {
         const next = { ...current };
@@ -2723,8 +3032,8 @@ export function LibrariesPage() {
     });
   }
 
-  function togglePatternRecognitionSection(section: PatternSectionKey) {
-    setPatternRecognitionSectionState((current: PatternRecognitionSectionState) =>
+  function togglePatternRecognitionSection(section: PatternRecognitionSectionToggleKey) {
+    setPatternRecognitionSectionState((current) =>
       savePatternRecognitionSectionState({
         ...current,
         [section]: !current[section],
@@ -2733,6 +3042,7 @@ export function LibrariesPage() {
   }
 
   function selectSettingsPanel(panelId: SettingsPanelId) {
+    if (desktopApp && panelId === "accounts") panelId = "configuredLibraries";
     setActiveSettingsPanelId(saveActiveSettingsPanel(panelId));
     setSettingsSearchQuery("");
     setIsSettingsMobileMenuOpen(false);
@@ -2743,6 +3053,31 @@ export function LibrariesPage() {
       nextParams.delete("library");
       nextParams.delete("focus");
     }
+    if (panelId === "accounts") nextParams.delete("account");
+    setSearchParams(nextParams);
+  }
+
+  function handleSettingsNavigationClick(panelId: SettingsPanelId) {
+    if (panelId === "accounts" && activeSettingsPanelId === "accounts") {
+      setAccountsOverviewResetKey((current) => current + 1);
+    }
+    selectSettingsPanel(panelId);
+  }
+
+  function selectQualityProfileTab(tab: QualityProfileTab) {
+    setActiveSettingsPanelId(saveActiveSettingsPanel("qualityProfiles"));
+    setActiveQualityProfileTab(tab);
+    if (tab !== "resolutionCategories") {
+      setActiveQualityProfileMediaType(tab);
+    }
+    setSettingsSearchQuery("");
+    setIsSettingsMobileMenuOpen(false);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set("section", "quality-profiles");
+    nextParams.set("qualityTab", tab === "resolutionCategories" ? "resolution-categories" : tab);
+    nextParams.delete("settingsFocus");
+    nextParams.delete("library");
+    nextParams.delete("focus");
     setSearchParams(nextParams);
   }
 
@@ -2753,6 +3088,9 @@ export function LibrariesPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("section", settingsSectionForPanel(panelId));
     nextParams.set("settingsFocus", match.target.focus ?? `settings-panel-${panelId}`);
+    if (match.target.id === "settings-panel-resolution-categories") {
+      nextParams.set("qualityTab", "resolution-categories");
+    }
     if (panelId !== "configuredLibraries") {
       nextParams.delete("library");
       nextParams.delete("focus");
@@ -2773,6 +3111,7 @@ export function LibrariesPage() {
   }
 
   async function toggleScanJobExpansion(jobId: number) {
+    const previousDeletion = deletedScanKeys.current.get(jobId);
     const nextOpen = !expandedScanJobIds[jobId];
     setExpandedScanJobIds((current) => ({ ...current, [jobId]: nextOpen }));
     if (!nextOpen || scanJobDetails[jobId] || scanJobDetailLoading[jobId]) {
@@ -2782,9 +3121,13 @@ export function LibrariesPage() {
     setScanJobDetailErrors((current) => ({ ...current, [jobId]: null }));
     try {
       const payload = await api.scanJobDetail(jobId);
-      setScanJobDetails((current) => ({ ...current, [jobId]: payload }));
+      if (previousDeletion === deletedScanKeys.current.get(jobId)) {
+        setScanJobDetails((current) => ({ ...current, [jobId]: payload }));
+      }
     } catch (reason) {
-      setScanJobDetailErrors((current) => ({ ...current, [jobId]: (reason as Error).message }));
+      if (previousDeletion === deletedScanKeys.current.get(jobId)) {
+        setScanJobDetailErrors((current) => ({ ...current, [jobId]: (reason as Error).message }));
+      }
     } finally {
       setScanJobDetailLoading((current) => {
         const next = { ...current };
@@ -2793,6 +3136,18 @@ export function LibrariesPage() {
       });
     }
   }
+
+  useEffect(() => {
+    if (
+      activeSettingsPanelId !== "logs" ||
+      !Number.isSafeInteger(requestedScanJobId) ||
+      requestedScanJobId < 1 ||
+      !recentScanJobs.some((job) => job.id === requestedScanJobId) ||
+      expandedScanJobIds[requestedScanJobId] ||
+      scanJobDetailLoading[requestedScanJobId]
+    ) return;
+    void toggleScanJobExpansion(requestedScanJobId);
+  }, [activeSettingsPanelId, expandedScanJobIds, recentScanJobs, requestedScanJobId, scanJobDetailLoading, toggleScanJobExpansion]);
 
   async function persistAppSettingsSnapshot(
     nextUserPatterns: string[],
@@ -2826,6 +3181,7 @@ export function LibrariesPage() {
     nextShowMusicQualityScore = showMusicQualityScore,
     nextInDepthDolbyVisionProfiles = inDepthDolbyVisionProfiles,
     fallbackToAppSettingsPatterns = true,
+    trackAutosave = true,
   ) {
     const effectiveUserPatterns =
       fallbackToAppSettingsPatterns && nextUserPatterns.length === 0
@@ -2835,7 +3191,7 @@ export function LibrariesPage() {
       fallbackToAppSettingsPatterns && nextDefaultPatterns.length === 0
         ? (appSettings.default_ignore_patterns ?? [])
         : nextDefaultPatterns;
-    return api.updateAppSettings({
+    const request = api.updateAppSettings({
       user_ignore_patterns: normalizeIgnorePatterns(effectiveUserPatterns),
       default_ignore_patterns: normalizeIgnorePatterns(effectiveDefaultPatterns),
       ...(nextResolutionCategories ? { resolution_categories: normalizeResolutionCategories(nextResolutionCategories) } : {}),
@@ -2859,6 +3215,7 @@ export function LibrariesPage() {
         show_all_playbacks_when_unstacked: showAllPlaybacksWhenUnstacked,
       },
     });
+    return trackAutosave ? trackSave(request) : request;
   }
 
   async function persistIgnorePatterns(
@@ -2869,6 +3226,7 @@ export function LibrariesPage() {
     nextHideQualityScoreMeter = hideQualityScoreMeter,
     nextUnlimitedPanelSize = unlimitedPanelSize,
     nextResolutionCategories?: ResolutionCategory[],
+    explicit = false,
   ) {
     const requestId = ignorePatternsRequestId.current + 1;
     ignorePatternsRequestId.current = requestId;
@@ -2887,7 +3245,9 @@ export function LibrariesPage() {
         showMusicQualityScore,
         inDepthDolbyVisionProfiles,
         false,
+        !explicit,
       );
+      if (explicit) actionNotice("success", "ignoreSaved", "Ignore rules saved.");
       const persisted = toPersistedIgnorePatterns(updated);
       if (requestId > ignorePatternsSuccessId.current) {
         ignorePatternsSuccessId.current = requestId;
@@ -2900,17 +3260,17 @@ export function LibrariesPage() {
         setIgnorePatternsStatus(null);
         setFeatureFlagsStatus(null);
         setScanPerformanceStatus(null);
-        setHistoryRetentionStatus(null);
         setResolutionCategoriesStatus(null);
         setPatternRecognitionStatus(null);
       }
       void refreshHistoryStorage().catch(() => undefined);
       return persisted;
     } catch (reason) {
+      if (explicit) actionNotice("error", "ignoreSaveFailed", "Could not save ignore rules.");
       if (requestId === ignorePatternsRequestId.current) {
         setUserIgnorePatternInputs(persistedIgnorePatterns.current.user);
         setDefaultIgnorePatternInputs(persistedIgnorePatterns.current.default);
-        setIgnorePatternsStatus((reason as Error).message);
+
       }
       return null;
     } finally {
@@ -2938,11 +3298,10 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setIgnorePatternsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
     } catch (reason) {
       setShowAnalyzedFilesCsvExport(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -2954,14 +3313,14 @@ export function LibrariesPage() {
     setFeatureFlagsStatus(null);
     setIsSavingFeatureFlags(true);
     try {
-      const updated = await api.updateAppSettings({
+      const updated = await trackSave(api.updateAppSettings({
         feature_flags: { hide_automatic_update_reminders: hidden },
-      });
+      }));
       applyUpdatedAppSettingsState(updated);
       setFeatureFlagsStatus(null);
     } catch (reason) {
       setHideAutomaticUpdateReminders(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -2985,11 +3344,10 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setIgnorePatternsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
     } catch (reason) {
       setShowFullWidthAppShell(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -3017,11 +3375,10 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setIgnorePatternsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
     } catch (reason) {
       setShowMusicQualityScore(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -3045,11 +3402,10 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setIgnorePatternsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
     } catch (reason) {
       setUnlimitedPanelSize(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -3078,11 +3434,10 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setIgnorePatternsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
     } catch (reason) {
       setInDepthDolbyVisionProfiles(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -3094,14 +3449,14 @@ export function LibrariesPage() {
     setFeatureFlagsStatus(null);
     setIsSavingFeatureFlags(true);
     try {
-      const updated = await api.updateAppSettings({
+      const updated = await trackSave(api.updateAppSettings({
         feature_flags: { show_all_playbacks_when_unstacked: enabled },
-      });
+      }));
       applyUpdatedAppSettingsState(updated);
       setFeatureFlagsStatus(null);
     } catch (reason) {
       setShowAllPlaybacksWhenUnstacked(previousValue);
-      setFeatureFlagsStatus((reason as Error).message);
+
     } finally {
       setIsSavingFeatureFlags(false);
     }
@@ -3130,6 +3485,7 @@ export function LibrariesPage() {
     field: "days" | "storage_limit_gb",
     value: string,
   ) {
+    if (!canEditAppSettings) return;
     historyRetentionInputsRef.current = {
       ...historyRetentionInputsRef.current,
       [bucket]: {
@@ -3144,10 +3500,10 @@ export function LibrariesPage() {
         [field]: value,
       },
     }));
-    setHistoryRetentionStatus(null);
   }
 
   async function saveHistoryRetention(bucket: HistoryRetentionBucketKey) {
+    if (!canEditAppSettings) return;
     const currentBucket = appHistoryRetention[bucket];
     const nextBucketInputs = historyRetentionInputsRef.current[bucket];
     const nextHistoryRetention = {
@@ -3162,7 +3518,6 @@ export function LibrariesPage() {
     };
 
     setIsSavingHistoryRetention(true);
-    setHistoryRetentionStatus(null);
     try {
       const updated = await persistAppSettingsSnapshot(
         userIgnorePatternInputs,
@@ -3179,32 +3534,33 @@ export function LibrariesPage() {
       setFeatureFlagsStatus(null);
       setScanPerformanceStatus(null);
       setResolutionCategoriesStatus(null);
-      setHistoryRetentionStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
-    } catch (reason) {
+    } catch {
       const revertedInputs = historyRetentionInputsFromSettings(appHistoryRetention);
       historyRetentionInputsRef.current = revertedInputs;
       setHistoryRetentionInputs(revertedInputs);
-      setHistoryRetentionStatusTone("error");
-      setHistoryRetentionStatus((reason as Error).message);
+
     } finally {
       setIsSavingHistoryRetention(false);
     }
   }
 
   function updateResolutionCategoryDraft(index: number, patch: Partial<ResolutionCategoryDraft>) {
+    if (!canEditResolutionCategories) return;
     setResolutionCategoryDrafts((current) =>
       current.map((draft, draftIndex) => (draftIndex === index ? { ...draft, ...patch } : draft)),
     );
     setResolutionCategoriesStatus(null);
   }
 
-  async function saveResolutionCategories(drafts: ResolutionCategoryDraft[] = resolutionCategoryDrafts) {
+  async function saveResolutionCategories(drafts: ResolutionCategoryDraft[] = resolutionCategoryDrafts): Promise<boolean> {
+    if (!canEditResolutionCategories) return false;
     const nextCategories = resolutionCategoriesFromDrafts(drafts);
     const changeKind = resolutionCategoryChangeSummary(persistedResolutionCategories.current, nextCategories);
     if (changeKind === "none") {
       setResolutionCategoriesStatus(null);
-      return;
+      setEditingResolutionCategoryId(null);
+      return true;
     }
 
     setIsSavingResolutionCategories(true);
@@ -3217,19 +3573,24 @@ export function LibrariesPage() {
         hideQualityScoreMeter,
         unlimitedPanelSize,
         nextCategories,
+        undefined, undefined, undefined, undefined, true, false,
       );
       const normalized = normalizeResolutionCategories(updated.resolution_categories);
       persistedResolutionCategories.current = normalized;
       setResolutionCategoryDrafts(cloneResolutionCategoryDrafts(normalized));
+      setEditingResolutionCategoryId(null);
       setResolutionCategoriesStatus(null);
       setIgnorePatternsStatus(null);
       setFeatureFlagsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       applyUpdatedAppSettingsState(updated);
       void refreshHistoryStorage().catch(() => undefined);
+      actionNotice("success", "resolutionSaved", "Resolution categories saved.");
+      return true;
     } catch (reason) {
-      setResolutionCategoriesStatus((reason as Error).message);
+      actionNotice("error", "resolutionFailed", "Could not save resolution categories.");
+
+      return false;
     } finally {
       setIsSavingResolutionCategories(false);
     }
@@ -3281,7 +3642,6 @@ export function LibrariesPage() {
       setIgnorePatternsStatus(null);
       setFeatureFlagsStatus(null);
       setResolutionCategoriesStatus(null);
-      setHistoryRetentionStatus(null);
       setPatternRecognitionStatus(null);
       setScanPerformanceStatus(null);
       void refreshHistoryStorage().catch(() => undefined);
@@ -3292,38 +3652,83 @@ export function LibrariesPage() {
       setScanWorkerCountInput(scanWorkerCountInputRef.current);
       setParallelScanJobsInput(parallelScanJobsInputRef.current);
       setComparisonScatterPointLimitInput(comparisonScatterPointLimitInputRef.current);
-      setScanPerformanceStatus((reason as Error).message);
+
     } finally {
       setIsSavingScanPerformance(false);
     }
   }
 
   function addResolutionCategoryDraft() {
+    if (!canEditResolutionCategories) return;
+    const id = createResolutionCategoryId("resolution", resolutionCategoryDrafts);
     setResolutionCategoryDrafts((current) => [
       ...current,
-      {
-        id: createResolutionCategoryId("resolution", current),
-        label: "",
-        min_width: 0,
-        min_height: 0,
-        persisted: false,
-      },
+      { id, label: "", min_width: 0, min_height: 0, persisted: false },
     ]);
+    setEditingResolutionCategoryId(id);
+    setResolutionCategoriesStatus(null);
+  }
+
+  function cloneResolutionCategoryDraft(index: number) {
+    if (!canEditResolutionCategories) return;
+    const source = resolutionCategoryDrafts[index];
+    if (!source || (source.min_width === 0 && source.min_height === 0)) return;
+    const baseLabel = t("libraries.resolutionCategories.copyLabel", { label: source.label });
+    const categoryIdFromLabel = (value: string) => value
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "resolution";
+    const existingIds = new Set(resolutionCategoryDrafts.map((category) => category.id));
+    let label = baseLabel;
+    let suffix = 2;
+    while (
+      existingIds.has(categoryIdFromLabel(label)) ||
+      resolutionCategoryDrafts.some((category) => category.label.trim().toLowerCase() === label.toLowerCase())
+    ) {
+      label = t("libraries.resolutionCategories.copyLabelNumbered", { label: source.label, count: suffix });
+      suffix += 1;
+    }
+    const clone: ResolutionCategoryDraft = {
+      ...source,
+      id: createResolutionCategoryId(label, resolutionCategoryDrafts),
+      label,
+      persisted: false,
+    };
+    setResolutionCategoryDrafts((current) => [...current, clone]);
+    setEditingResolutionCategoryId(clone.id);
+    setResolutionCategoriesStatus(null);
+  }
+
+  function cancelResolutionCategoryEdit(category: ResolutionCategoryDraft) {
+    setResolutionCategoryDrafts((current) => category.persisted
+      ? cloneResolutionCategoryDrafts(persistedResolutionCategories.current)
+      : current.filter((draft) => draft.id !== category.id));
+    setEditingResolutionCategoryId(null);
     setResolutionCategoriesStatus(null);
   }
 
   async function removeResolutionCategoryDraft(index: number) {
+    if (!canEditResolutionCategories) return;
+    const category = resolutionCategoryDrafts[index];
+    if (!category || (category.min_width === 0 && category.min_height === 0)) return;
+    const currentDrafts = resolutionCategoryDrafts;
     const nextDrafts = resolutionCategoryDrafts.filter((_, draftIndex) => draftIndex !== index);
     setResolutionCategoryDrafts(nextDrafts);
+    setEditingResolutionCategoryId(null);
     setResolutionCategoriesStatus(null);
-    await saveResolutionCategories(nextDrafts);
+    const saved = await saveResolutionCategories(nextDrafts);
+    if (!saved) setResolutionCategoryDrafts(currentDrafts);
   }
 
   async function restoreDefaultResolutionCategories() {
+    if (!canEditResolutionCategories) return;
     const nextDrafts = cloneResolutionCategoryDrafts(DEFAULT_RESOLUTION_CATEGORIES);
+    const currentDrafts = resolutionCategoryDrafts;
     setResolutionCategoryDrafts(nextDrafts);
     setResolutionCategoriesStatus(null);
-    await saveResolutionCategories(nextDrafts);
+    const saved = await saveResolutionCategories(nextDrafts);
+    if (!saved) setResolutionCategoryDrafts(currentDrafts);
   }
 
   function scheduleIgnorePatternsSave(nextPatterns: string[], nextDefaultPatterns: string[] = []) {
@@ -3333,18 +3738,23 @@ export function LibrariesPage() {
     if (ignorePatternsSaveTimer.current) {
       window.clearTimeout(ignorePatternsSaveTimer.current);
     }
-    ignorePatternsSaveTimer.current = window.setTimeout(() => {
+    const save = () => {
+      if (ignorePatternsSaveTimer.current) window.clearTimeout(ignorePatternsSaveTimer.current);
       ignorePatternsSaveTimer.current = null;
+      pendingIgnoreSave.current = null;
       void persistIgnorePatterns(nextPatterns, nextDefaultPatterns);
-    }, 450);
+    };
+    pendingIgnoreSave.current = save;
+    ignorePatternsSaveTimer.current = window.setTimeout(save, 450);
   }
 
-  function flushIgnorePatternsSave(nextPatterns: string[], nextDefaultPatterns: string[] = []) {
+  function flushIgnorePatternsSave(nextPatterns: string[], nextDefaultPatterns: string[] = [], explicit = false) {
     if (ignorePatternsSaveTimer.current) {
       window.clearTimeout(ignorePatternsSaveTimer.current);
       ignorePatternsSaveTimer.current = null;
+      pendingIgnoreSave.current = null;
     }
-    return persistIgnorePatterns(nextPatterns, nextDefaultPatterns);
+    return persistIgnorePatterns(nextPatterns, nextDefaultPatterns, undefined, undefined, undefined, undefined, undefined, explicit);
   }
 
   async function addIgnorePattern() {
@@ -3352,7 +3762,7 @@ export function LibrariesPage() {
     if (!candidate) {
       return;
     }
-    const updated = await flushIgnorePatternsSave([...combinedIgnorePatterns(), candidate]);
+    const updated = await flushIgnorePatternsSave([...combinedIgnorePatterns(), candidate], [], true);
     if (updated) {
       setIgnorePatternDraft("");
     }
@@ -3362,7 +3772,7 @@ export function LibrariesPage() {
     const nextPatterns = combinedIgnorePatterns().filter((_, rowIndex) => rowIndex !== index);
     setUserIgnorePatternInputs(nextPatterns);
     setDefaultIgnorePatternInputs([]);
-    await flushIgnorePatternsSave(nextPatterns);
+    await flushIgnorePatternsSave(nextPatterns, [], true);
   }
 
   function updateIgnorePattern(index: number, value: string) {
@@ -3446,7 +3856,7 @@ export function LibrariesPage() {
     setIsSavingPatternRecognition(true);
     setPatternRecognitionStatus(null);
     try {
-      const updated = await api.updateAppSettings({
+      const updated = await trackSave(api.updateAppSettings({
         pattern_recognition: {
           analyze_bonus_content: true,
           show_season_patterns: {
@@ -3468,18 +3878,17 @@ export function LibrariesPage() {
             default_file_patterns: [],
           },
         },
-      });
+      }));
       applyUpdatedAppSettingsState(updated);
       setIgnorePatternsStatus(null);
       setFeatureFlagsStatus(null);
       setScanPerformanceStatus(null);
-      setHistoryRetentionStatus(null);
       setResolutionCategoriesStatus(null);
     } catch (reason) {
       const reverted = normalizePatternRecognitionInputs(appSettings.pattern_recognition);
       setPatternRecognitionInputs(reverted);
       setDuplicateDurationToleranceInput(String(reverted.duplicate_matching.duration_tolerance_seconds));
-      setPatternRecognitionStatus((reason as Error).message);
+
     } finally {
       setIsSavingPatternRecognition(false);
     }
@@ -3581,7 +3990,7 @@ export function LibrariesPage() {
     setUserIgnorePatternInputs([]);
     setDefaultIgnorePatternInputs(defaultPatterns);
     setIgnorePatternDraft("");
-    await flushIgnorePatternsSave([], defaultPatterns);
+    await flushIgnorePatternsSave([], defaultPatterns, true);
   }
 
   async function updateShowSeasonRecognitionMode(mode: "folder_depth" | "regex") {
@@ -3609,48 +4018,6 @@ export function LibrariesPage() {
       ...patternRecognitionInputs,
       show_season_patterns: nextShowSeasonPatterns,
     });
-  }
-
-  function ScanLogDetailSection({
-    children,
-    count,
-    isExpandable,
-    summary = "",
-    title,
-  }: {
-    children: ReactNode;
-    count: number;
-    isExpandable: boolean;
-    summary?: string;
-    title: string;
-  }) {
-    const header = (
-      <>
-        <span className="scan-log-collapse-copy">
-          <strong>{title}</strong>
-          {summary ? <span className="scan-log-collapse-summary">{summary}</span> : null}
-        </span>
-        <span className="scan-log-collapse-meta">
-          <span className="badge">{count}</span>
-          {isExpandable ? <ChevronRight aria-hidden="true" className="nav-icon scan-log-collapse-icon" /> : null}
-        </span>
-      </>
-    );
-
-    if (!isExpandable) {
-      return (
-        <div className="scan-log-detail-section scan-log-detail-section-empty">
-          <div className="scan-log-collapse-toggle scan-log-collapse-toggle-static">{header}</div>
-        </div>
-      );
-    }
-
-    return (
-      <details className="scan-log-detail-section scan-log-collapsible-block">
-        <summary className="scan-log-collapse-toggle">{header}</summary>
-        {children}
-      </details>
-    );
   }
 
   function renderScanPathList(
@@ -3690,7 +4057,10 @@ export function LibrariesPage() {
       return;
     }
 
-    await navigator.clipboard.writeText(buildScanFailureDiagnostic(job, section, entry));
+    try {
+      await navigator.clipboard.writeText(buildScanFailureDiagnostic(job, section, entry));
+      actionNotice("success", "copied", "Copied to the clipboard.");
+    } catch { actionNotice("error", "copyFailed", "Could not copy to the clipboard."); return; }
     const diagnosticKey = `${job.id}:${section}:${entry.path}`;
     setCopiedScanDiagnosticKey(diagnosticKey);
     if (copiedScanDiagnosticResetTimer.current !== null) {
@@ -3749,6 +4119,22 @@ export function LibrariesPage() {
     }
     if (!detail) {
       return null;
+    }
+
+    if (detail.quality_progress) {
+      return (
+        <div className="scan-log-detail">
+          <div className="scan-log-summary-meta scan-log-summary-meta-detail">
+            <span>{t("scanLogs.startedAt")}: {formatDate(detail.started_at)}</span>
+            <span>{t("scanLogs.finishedAt")}: {formatDate(detail.finished_at)}</span>
+            <span>{t("scanLogs.duration")}: {formatDuration(detail.duration_seconds)}</span>
+          </div>
+          <div className="notice">{t("scanLogs.qualityProgress", {
+            processed: detail.quality_progress.files_scanned,
+            total: detail.quality_progress.files_total,
+          })}</div>
+        </div>
+      );
     }
 
     const patternHits = detail.scan_summary.discovery.ignored_pattern_hits;
@@ -3980,6 +4366,8 @@ export function LibrariesPage() {
         return t("libraries.historyRetention.progressFileHistory");
       case "reconstructing_library_history":
         return t("libraries.historyRetention.progressLibraryHistory");
+      case "saving_history":
+        return t("libraries.historyRetention.progressSavingHistory");
       case "completed":
         return t("libraries.historyRetention.progressCompleted");
       case "failed":
@@ -3991,7 +4379,7 @@ export function LibrariesPage() {
 
   function formatHistoryReconstructionPhaseDetail(status: HistoryReconstructionStatus) {
     if (status.status === "queued") {
-      return null;
+      return t("libraries.historyRetention.progressQueuedDetail");
     }
     if (status.phase === "loading_libraries") {
       return t("libraries.historyRetention.progressLibraries", {
@@ -4079,13 +4467,15 @@ export function LibrariesPage() {
             onClick={onToggle}
           >
             <span className="ignore-pattern-section-title">{title}</span>
-            <span className="sr-only">{count}</span>
+            {options.showCount === false ? null : <span className="sr-only">{count}</span>}
           </button>
           {options.titleAddon}
         </div>
-        <span className="ignore-pattern-section-meta">
-          <span className="badge">{count}</span>
-        </span>
+        {options.showCount === false ? null : (
+          <span className="ignore-pattern-section-meta">
+            <span className="badge">{count}</span>
+          </span>
+        )}
         {options.headerAction ? (
           <div className="ignore-pattern-section-header-action">{options.headerAction}</div>
         ) : null}
@@ -4168,14 +4558,71 @@ export function LibrariesPage() {
     );
   }
 
+  function renderPatternRecognitionListEntries(key: PatternSectionKey, placeholder: string) {
+    const patterns = patternListValue(patternRecognitionInputs, key);
+    const draftValue = patternRecognitionDrafts[key];
+    return (
+      <div className="ignore-pattern-section-body">
+        <div className="ignore-pattern-row ignore-pattern-row-draft">
+          <div className="ignore-pattern-control">
+            <input
+              className="settings-choice-input"
+              type="text"
+              value={draftValue}
+              onChange={(event) => {
+                setPatternRecognitionDrafts((current) => ({ ...current, [key]: event.target.value }));
+                setPatternRecognitionStatus(null);
+              }}
+              placeholder={placeholder}
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="secondary icon-only-button ignore-pattern-action-button"
+              aria-label={t("libraries.patternRecognition.addPattern")}
+              disabled={isSavingPatternRecognition || !draftValue.trim()}
+              onClick={() => void addPatternRecognitionEntry(key)}
+            >
+              <Plus aria-hidden="true" className="nav-icon" />
+            </button>
+          </div>
+        </div>
+        <div className="ignore-patterns-stack">
+          {patterns.map((pattern, index) => (
+            <div className="ignore-pattern-row ignore-pattern-row-saved" key={`${key}-${index}`}>
+              <div className="ignore-pattern-control">
+                <input
+                  className="settings-choice-input"
+                  type="text"
+                  value={pattern}
+                  onChange={(event) => updatePatternRecognitionEntry(key, index, event.target.value)}
+                  onBlur={() => void finalizePatternRecognitionEntry(key, index)}
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="secondary icon-only-button ignore-pattern-action-button"
+                  aria-label={t("libraries.patternRecognition.removePattern", { index: index + 1 })}
+                  disabled={isSavingPatternRecognition}
+                  onClick={() => void removePatternRecognitionEntry(key, index)}
+                >
+                  <Trash2 aria-hidden="true" className="nav-icon" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   function renderPatternRecognitionList(
-    key: PatternSectionKey,
+    key: PatternRecognitionListSectionKey,
     title: string,
     placeholder: string,
     options: PatternRecognitionSectionHeaderOptions = {},
   ) {
     const patterns = patternListValue(patternRecognitionInputs, key);
-    const draftValue = patternRecognitionDrafts[key];
     const expanded = patternRecognitionSectionState[key];
     return (
       <div className="ignore-pattern-section pattern-recognition-section" key={key}>
@@ -4186,59 +4633,7 @@ export function LibrariesPage() {
           () => togglePatternRecognitionSection(key),
           options,
         )}
-        {expanded ? (
-          <div className="ignore-pattern-section-body">
-            <div className="ignore-pattern-row ignore-pattern-row-draft">
-              <div className="ignore-pattern-control">
-                <input
-                  className="settings-choice-input"
-                  type="text"
-                  value={draftValue}
-                  onChange={(event) => {
-                    setPatternRecognitionDrafts((current) => ({ ...current, [key]: event.target.value }));
-                    setPatternRecognitionStatus(null);
-                  }}
-                  placeholder={placeholder}
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="secondary icon-only-button ignore-pattern-action-button"
-                  aria-label={t("libraries.patternRecognition.addPattern")}
-                  disabled={isSavingPatternRecognition || !draftValue.trim()}
-                  onClick={() => void addPatternRecognitionEntry(key)}
-                >
-                  <Plus aria-hidden="true" className="nav-icon" />
-                </button>
-              </div>
-            </div>
-            <div className="ignore-patterns-stack">
-              {patterns.map((pattern, index) => (
-                <div className="ignore-pattern-row ignore-pattern-row-saved" key={`${key}-${index}`}>
-                  <div className="ignore-pattern-control">
-                    <input
-                      className="settings-choice-input"
-                      type="text"
-                      value={pattern}
-                      onChange={(event) => updatePatternRecognitionEntry(key, index, event.target.value)}
-                      onBlur={() => void finalizePatternRecognitionEntry(key, index)}
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="secondary icon-only-button ignore-pattern-action-button"
-                      aria-label={t("libraries.patternRecognition.removePattern", { index: index + 1 })}
-                      disabled={isSavingPatternRecognition}
-                      onClick={() => void removePatternRecognitionEntry(key, index)}
-                    >
-                      <Trash2 aria-hidden="true" className="nav-icon" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : null}
+        {expanded ? renderPatternRecognitionListEntries(key, placeholder) : null}
       </div>
     );
   }
@@ -5144,6 +5539,7 @@ export function LibrariesPage() {
                     <TooltipTrigger
                       ariaLabel={t("libraries.quality.visualDensityTooltipAria")}
                       content={t("libraries.quality.visualDensityHint")}
+                      className="settings-heading-tooltip"
                       align="start"
                     />
                   </span>
@@ -5499,6 +5895,8 @@ export function LibrariesPage() {
           </div>
         ) : (
           <PathBrowser
+            context="edit"
+            libraryId={pathDialogForm.libraryId}
             value={pathDialogForm.path}
             selectedPaths={pathDialogForm.paths}
             onChange={(path) => setPathDialogForm((current) => current ? { ...current, path } : current)}
@@ -5538,6 +5936,10 @@ export function LibrariesPage() {
 
   function renderQualityProfilesPanel() {
     const visibleProfiles = qualityProfiles.filter((profile) => profile.media_type === activeQualityProfileMediaType);
+    const visibleQualityProfileTabs: QualityProfileTab[] = [
+      ...(canViewQualityProfiles ? QUALITY_PROFILE_MEDIA_TYPES : []),
+      ...(canViewResolutionCategories ? ["resolutionCategories" as const] : []),
+    ];
     const draft = qualityProfileDraft;
     const isBuiltInProtected = Boolean(draft?.is_builtin);
     const builtInProtectedHint = t("libraries.qualityProfiles.builtInProtectedHint");
@@ -5548,7 +5950,7 @@ export function LibrariesPage() {
 
     const selectMediaType = (mediaType: QualityProfileMediaType) => {
       setIsRenamingQualityProfile(false);
-      setActiveQualityProfileMediaType(mediaType);
+      selectQualityProfileTab(mediaType);
       const nextProfile =
         qualityProfiles.find((profile) => profile.media_type === mediaType && profile.is_default)
         ?? qualityProfiles.find((profile) => profile.media_type === mediaType)
@@ -5638,13 +6040,13 @@ export function LibrariesPage() {
                               title={t("libraries.qualityProfiles.editResolutionCategories")}
                               onClick={(event) => {
                                 event.stopPropagation();
-                                selectSettingsPanel("resolutionCategories");
+                                selectQualityProfileTab("resolutionCategories");
                               }}
                               onKeyDown={(event) => {
                                 if (event.key === "Enter" || event.key === " ") {
                                   event.preventDefault();
                                   event.stopPropagation();
-                                  selectSettingsPanel("resolutionCategories");
+                                  selectQualityProfileTab("resolutionCategories");
                                 }
                               }}
                             >
@@ -5712,55 +6114,142 @@ export function LibrariesPage() {
     return (
       <AsyncPanel
         title={t("libraries.qualityProfiles.title")}
-        loading={qualityProfilesLoading}
-        error={qualityProfilesError}
+        loading={canViewQualityProfiles && activeQualityProfileTab !== "resolutionCategories" && qualityProfilesLoading}
+        error={canViewQualityProfiles && activeQualityProfileTab !== "resolutionCategories" ? qualityProfilesError : null}
       >
         <div className="quality-profile-panel-stack">
           <div className="compatibility-profile-list quality-profile-list">
             <div className="settings-profile-toggle-row transcode-automation-toggle-row quality-profile-toggle-row">
               <div className="transcode-automation-tab-controls">
-                <div className="transcode-automation-tab-list" role="tablist" aria-label={t("libraries.qualityProfiles.mediaType")} aria-orientation="horizontal">
-                  {(["video", "music", "audiobook"] as QualityProfileMediaType[]).map((mediaType, index) => (
-                    <button
-                      key={mediaType}
-                      type="button"
-                      id={`quality-profile-media-tab-${mediaType}`}
-                      role="tab"
-                      className={`transcode-automation-tab-button${activeQualityProfileMediaType === mediaType ? " active" : ""}`}
-                      aria-selected={activeQualityProfileMediaType === mediaType}
-                      tabIndex={activeQualityProfileMediaType === mediaType ? 0 : -1}
-                      data-toggle-key={mediaType}
-                      onClick={() => selectMediaType(mediaType)}
-                      onKeyDown={(event) => {
-                        let nextIndex: number | null = null;
-                        if (event.key === "ArrowRight") nextIndex = (index + 1) % 3;
-                        if (event.key === "ArrowLeft") nextIndex = (index + 2) % 3;
-                        if (event.key === "Home") nextIndex = 0;
-                        if (event.key === "End") nextIndex = 2;
-                        if (nextIndex === null) return;
-                        event.preventDefault();
-                        const nextMediaType = (["video", "music", "audiobook"] as QualityProfileMediaType[])[nextIndex];
-                        selectMediaType(nextMediaType);
-                        window.requestAnimationFrame(() => document.getElementById(`quality-profile-media-tab-${nextMediaType}`)?.focus());
-                      }}
-                    >
-                      <span className="transcode-automation-tab-label">{t(`libraries.qualityProfiles.mediaTypes.${mediaType}`)}</span>
-                    </button>
-                  ))}
+                <div className="transcode-automation-tab-list" role="tablist" aria-label={t("libraries.qualityProfiles.title")} aria-orientation="horizontal">
+                  {visibleQualityProfileTabs.map((tab, index) => {
+                    const isResolutionCategories = tab === "resolutionCategories";
+                    const tabId = `quality-profile-media-tab-${isResolutionCategories ? "resolution-categories" : tab}`;
+                    const label = isResolutionCategories
+                      ? t("libraries.resolutionCategories.title")
+                      : t(`libraries.qualityProfiles.mediaTypes.${tab}`);
+                    const tabClassName = `transcode-automation-tab-button${activeQualityProfileTab === tab ? " active" : ""}`;
+                    const dataToggleKey = isResolutionCategories ? "resolution-categories" : tab;
+                    const dataSettingsSearchTarget = isResolutionCategories ? "quality-profile-media-tab-resolution-categories" : undefined;
+                    const handleTabClick = () => {
+                      if (isResolutionCategories) {
+                        selectQualityProfileTab(tab);
+                      } else {
+                        selectMediaType(tab);
+                      }
+                    };
+                    const handleTabKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+                      let nextIndex: number | null = null;
+                      if (event.key === "ArrowRight") nextIndex = (index + 1) % visibleQualityProfileTabs.length;
+                      if (event.key === "ArrowLeft") nextIndex = (index + visibleQualityProfileTabs.length - 1) % visibleQualityProfileTabs.length;
+                      if (event.key === "Home") nextIndex = 0;
+                      if (event.key === "End") nextIndex = visibleQualityProfileTabs.length - 1;
+                      if (nextIndex === null) return;
+                      event.preventDefault();
+                      const nextTab = visibleQualityProfileTabs[nextIndex];
+                      if (nextTab === "resolutionCategories") {
+                        selectQualityProfileTab(nextTab);
+                      } else {
+                        selectMediaType(nextTab);
+                      }
+                      const nextTabId = `quality-profile-media-tab-${nextTab === "resolutionCategories" ? "resolution-categories" : nextTab}`;
+                      window.requestAnimationFrame(() => document.getElementById(nextTabId)?.focus());
+                    };
+                    const tabContent = <span className="transcode-automation-tab-label">{label}</span>;
+
+                    if (isResolutionCategories && activeQualityProfileTab === "resolutionCategories") {
+                      return (
+                        <TooltipTrigger
+                          key={tab}
+                          as="button"
+                          id={tabId}
+                          role="tab"
+                          className={tabClassName}
+                          ariaLabel={label}
+                          ariaExpanded={null}
+                          ariaSelected
+                          tabIndex={0}
+                          dataToggleKey={dataToggleKey}
+                          dataSettingsSearchTarget={dataSettingsSearchTarget}
+                          content={RESOLUTION_CATEGORY_TOOLTIP}
+                          hoverOpenDelay={350}
+                          preserveLineBreaks
+                          pinOnClick={false}
+                          onClick={handleTabClick}
+                          onKeyDown={handleTabKeyDown}
+                        >
+                          {tabContent}
+                        </TooltipTrigger>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        id={tabId}
+                        role="tab"
+                        className={tabClassName}
+                        aria-selected={activeQualityProfileTab === tab}
+                        tabIndex={activeQualityProfileTab === tab ? 0 : -1}
+                        data-toggle-key={dataToggleKey}
+                        data-settings-search-target={dataSettingsSearchTarget}
+                        onClick={handleTabClick}
+                        onKeyDown={handleTabKeyDown}
+                      >
+                        {tabContent}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-              <div className="settings-profile-toggle-actions">
-                <button
-                  type="button"
-                  className="secondary small settings-panel-header-action"
-                  disabled={qualityProfileSaving}
-                  onClick={() => void createNewQualityProfile()}
-                >
-                  <Plus aria-hidden="true" className="nav-icon" />
-                  <span>{t("libraries.qualityProfiles.create")}</span>
-                </button>
-              </div>
+              {(activeQualityProfileTab === "resolutionCategories" ? canViewResolutionCategories : canViewQualityProfiles) ? (
+                <div className="settings-profile-toggle-actions">
+                  {activeQualityProfileTab === "resolutionCategories" ? (
+                    <>
+                      <TooltipTrigger
+                        ariaLabel={t("libraries.resolutionCategories.restoreDefaults")}
+                        content={t("libraries.resolutionCategories.restoreDefaults")}
+                        className="secondary icon-only-button resolution-category-restore-button"
+                        disabled={
+                          !canEditResolutionCategories ||
+                          !appSettingsLoaded ||
+                          isSavingResolutionCategories ||
+                          editingResolutionCategoryId !== null ||
+                          resolutionCategoryDefaultsChangeKind === "none"
+                        }
+                        pinOnClick={false}
+                        onClick={() => void restoreDefaultResolutionCategories()}
+                      >
+                        <History aria-hidden="true" className="nav-icon" size={16} />
+                      </TooltipTrigger>
+                      <button
+                        type="button"
+                        className="secondary small settings-panel-header-action resolution-category-add"
+                        onClick={addResolutionCategoryDraft}
+                        disabled={!canEditResolutionCategories || !appSettingsLoaded || isSavingResolutionCategories || editingResolutionCategoryId !== null}
+                      >
+                        <Plus aria-hidden="true" className="nav-icon" size={15} />
+                        {t("libraries.resolutionCategories.addCategory")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary small settings-panel-header-action"
+                      disabled={qualityProfileSaving}
+                      onClick={() => void createNewQualityProfile()}
+                    >
+                      <Plus aria-hidden="true" className="nav-icon" />
+                      <span>{t("libraries.qualityProfiles.create")}</span>
+                    </button>
+                  )}
+                </div>
+              ) : null}
             </div>
+            {activeQualityProfileTab === "resolutionCategories" ? renderResolutionCategoriesEditor() : null}
+            {activeQualityProfileTab !== "resolutionCategories" && canViewQualityProfiles ? (
+              <>
             {visibleProfiles.map((profile) => {
               const expanded = expandedQualityProfileId === profile.id;
               const profileDraft = draft?.id === profile.id ? draft : null;
@@ -5895,6 +6384,8 @@ export function LibrariesPage() {
               );
             })}
             {!visibleProfiles.length ? <p className="compatibility-profile-search-empty">{t("libraries.qualityProfiles.empty")}</p> : null}
+              </>
+            ) : null}
           </div>
         </div>
       </AsyncPanel>
@@ -5910,6 +6401,134 @@ export function LibrariesPage() {
     DEFAULT_RESOLUTION_CATEGORIES,
     normalizedResolutionDrafts,
   );
+
+  function renderResolutionCategoriesEditor() {
+    return (
+      <div className="quality-profile-resolution-categories">
+        {!canEditResolutionCategories ? <p className="field-hint">{t("access.readOnly")}</p> : null}
+        <div className="compatibility-profile-list quality-profile-list resolution-category-list">
+          {resolutionCategoryDrafts.map((category, index) => {
+            const isEditing = editingResolutionCategoryId === category.id;
+            const isFallback = category.persisted && persistedResolutionCategories.current.some(
+              (persisted) => persisted.id === category.id && persisted.min_width === 0 && persisted.min_height === 0,
+            );
+            const fallbackCount = normalizedResolutionDrafts.filter(
+              (draft) => draft.min_width === 0 && draft.min_height === 0,
+            ).length;
+            const canSaveDraft = Boolean(category.label.trim()) && fallbackCount === 1 && resolutionCategoryChangeKind !== "none";
+            const otherCategoryIsEditing = editingResolutionCategoryId !== null && !isEditing;
+            const fieldsDisabled = !canEditResolutionCategories || !appSettingsLoaded || isSavingResolutionCategories;
+
+            return (
+                <article className={`compatibility-profile-list-item${isEditing ? " is-editing" : ""}`} key={category.id}>
+                  <div className={`compatibility-profile-list-row quality-profile-list-row resolution-category-list-row${isEditing ? " is-editing" : ""}`}>
+                    {isEditing ? (
+                      <div className="resolution-category-edit-fields">
+                        <SettingsInlineLabelInput
+                          id={`resolution-category-label-${category.id}`}
+                          label={t("libraries.resolutionCategories.label")}
+                          wrapperClassName="is-label"
+                          type="text"
+                          placeholder={category.persisted ? undefined : t("libraries.resolutionCategories.newCategory")}
+                          value={category.label}
+                          disabled={fieldsDisabled}
+                          onChange={(event) => updateResolutionCategoryDraft(index, { label: event.target.value })}
+                        />
+                        <SettingsInlineLabelInput
+                          id={`resolution-category-width-${category.id}`}
+                          label={t("libraries.resolutionCategories.minWidth")}
+                          type="number"
+                          min={0}
+                          value={category.min_width}
+                          disabled={fieldsDisabled || isFallback}
+                          onChange={(event) => updateResolutionCategoryDraft(index, { min_width: Number(event.target.value) })}
+                        />
+                        <SettingsInlineLabelInput
+                          id={`resolution-category-height-${category.id}`}
+                          label={t("libraries.resolutionCategories.minHeight")}
+                          type="number"
+                          min={0}
+                          value={category.min_height}
+                          disabled={fieldsDisabled || isFallback}
+                          onChange={(event) => updateResolutionCategoryDraft(index, { min_height: Number(event.target.value) })}
+                        />
+                      </div>
+                    ) : (
+                      <div className="transcode-automation-list-copy quality-profile-list-copy resolution-category-list-copy">
+                        <strong>{category.label || t("libraries.resolutionCategories.newCategory")}</strong>
+                        <small>{t("libraries.resolutionCategories.minWidthValue", { value: category.min_width })}</small>
+                        <small>{t("libraries.resolutionCategories.minHeightValue", { value: category.min_height })}</small>
+                      </div>
+                    )}
+                    <div className="compatibility-profile-quick-actions quality-profile-quick-actions resolution-category-quick-actions">
+                      {isEditing ? (
+                        <>
+                          <button
+                            type="button"
+                            className="quality-profile-action-button is-save"
+                            title={t("libraries.resolutionCategories.save")}
+                            aria-label={t("libraries.resolutionCategories.save")}
+                            disabled={fieldsDisabled || !canSaveDraft}
+                            onClick={() => void saveResolutionCategories()}
+                          >
+                            <Save aria-hidden="true" className="nav-icon" />
+                          </button>
+                          <button
+                            type="button"
+                            className="quality-profile-action-button"
+                            title={t("libraries.resolutionCategories.cancel")}
+                            aria-label={t("libraries.resolutionCategories.cancel")}
+                            disabled={isSavingResolutionCategories}
+                            onClick={() => cancelResolutionCategoryEdit(category)}
+                          >
+                            <X aria-hidden="true" className="nav-icon" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="quality-profile-action-button"
+                            title={t("libraries.resolutionCategories.edit")}
+                            aria-label={t("libraries.resolutionCategories.edit")}
+                            disabled={!canEditResolutionCategories || !appSettingsLoaded || isSavingResolutionCategories || otherCategoryIsEditing}
+                            onClick={() => setEditingResolutionCategoryId(category.id)}
+                          >
+                            <SquarePenIcon aria-hidden="true" className="nav-icon" size={17} />
+                          </button>
+                          <button
+                            type="button"
+                            className="quality-profile-action-button"
+                            title={t("libraries.resolutionCategories.clone")}
+                            aria-label={t("libraries.resolutionCategories.clone")}
+                            disabled={!canEditResolutionCategories || !appSettingsLoaded || isSavingResolutionCategories || isFallback || otherCategoryIsEditing}
+                            onClick={() => cloneResolutionCategoryDraft(index)}
+                          >
+                            <CopyIcon aria-hidden="true" className="nav-icon" />
+                          </button>
+                          <button
+                            type="button"
+                            className="quality-profile-action-button"
+                            title={t("libraries.resolutionCategories.delete")}
+                            aria-label={t("libraries.resolutionCategories.delete")}
+                            disabled={!canEditResolutionCategories || resolutionCategoryDrafts.length <= 1 || isSavingResolutionCategories || isFallback || otherCategoryIsEditing}
+                            onClick={() => void removeResolutionCategoryDraft(index)}
+                          >
+                            <DeleteIcon aria-hidden="true" className="nav-icon" size={18} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </article>
+            );
+          })}
+        </div>
+        {isSavingResolutionCategories ? <p className="field-hint">{t("libraries.resolutionCategories.saving")}</p> : null}
+        {resolutionCategoriesStatus ? <div className="alert">{resolutionCategoriesStatus}</div> : null}
+      </div>
+    );
+  }
 
   return (
     <>
@@ -5972,7 +6591,7 @@ export function LibrariesPage() {
                         className={`settings-navigation-item settings-mobile-navigation-item${active ? " active" : ""}`}
                         aria-current={active ? "page" : undefined}
                         tabIndex={isSettingsMobileMenuOpen ? 0 : -1}
-                        onClick={() => selectSettingsPanel(item.id)}
+                        onClick={() => handleSettingsNavigationClick(item.id)}
                       >
                         {active ? <span className="nav-active-pill" aria-hidden="true" /> : null}
                         <span className="settings-navigation-item-content">
@@ -6062,7 +6681,7 @@ export function LibrariesPage() {
             </div>
           ) : null}
           <nav className="settings-navigation-list">
-            {(isSettingsNavCollapsed ? SETTINGS_NAV_GROUPS : visibleSettingsNavigationGroups).map((group) => (
+            {visibleSettingsNavigationGroups.map((group) => (
               <div className="settings-navigation-group" key={group.id}>
                 {!isSettingsNavCollapsed ? (
                   <div className="settings-navigation-group-label">{t(group.labelKey)}</div>
@@ -6080,7 +6699,7 @@ export function LibrariesPage() {
                       aria-label={label}
                       title={isSettingsNavCollapsed ? label : undefined}
                       data-settings-panel-id={item.id}
-                      onClick={() => selectSettingsPanel(item.id)}
+                      onClick={() => handleSettingsNavigationClick(item.id)}
                     >
                       {active ? <span className="nav-active-pill" aria-hidden="true" /> : null}
                       <span className="settings-navigation-item-content">
@@ -6129,6 +6748,7 @@ export function LibrariesPage() {
         <div
           className="settings-main-column"
         >
+          {!desktopApp && activeSettingsPanelId === "accounts" ? <AccountsPanel overviewResetKey={accountsOverviewResetKey} openOwnAccount={searchParams.get("account") === "me" || searchParams.get("section") === "personal-account"} onCloseAccount={() => { const nextParams = new URLSearchParams(searchParams); nextParams.delete("account"); nextParams.set("section", "accounts"); setSearchParams(nextParams, { replace: true }); }} /> : null}
           {activeSettingsPanelId === "configuredLibraries" ? (
           <AsyncPanel
             title={t("libraries.settingsNavigationLibraries")}
@@ -6442,6 +7062,7 @@ export function LibrariesPage() {
                             <TooltipTrigger
                               ariaLabel={t("libraries.sections.source.descriptionAria")}
                               content={t("libraries.sections.source.description")}
+                              className="settings-heading-tooltip"
                             >
                               ?
                             </TooltipTrigger>
@@ -6522,6 +7143,7 @@ export function LibrariesPage() {
                             <TooltipTrigger
                               ariaLabel={t("libraries.sections.analysis.descriptionAria")}
                               content={t("libraries.sections.analysis.description")}
+                              className="settings-heading-tooltip"
                             >
                               ?
                             </TooltipTrigger>
@@ -6564,13 +7186,19 @@ export function LibrariesPage() {
                         id={`history-added-date-source-${library.id}`}
                         className="settings-choice-input"
                         value={library.history_added_date_source || "medialyze"}
-                        disabled={isDeletingLibrary || Boolean(historySourcePending[library.id])}
+                        disabled={!canEditLibraryConnectorSettings || isDeletingLibrary || Boolean(historySourcePending[library.id])}
+                        aria-describedby={!canEditLibraryConnectorSettings ? `library-connector-owner-hint-${library.id}` : undefined}
                         onChange={(event) => void updateLibraryHistorySource(library, event.target.value as HistoryAddedDateSource)}
                       >
                         <option value="medialyze">{t("jellyfin.historySourceMedialyze")}</option>
                         <option value="jellyfin">{t("jellyfin.historySourceJellyfin")}</option>
                         <option value="connector">{t("connectors.historySource")}</option>
                       </select>
+                      {!canEditLibraryConnectorSettings ? (
+                        <p id={`library-connector-owner-hint-${library.id}`} className="field-hint">
+                          {t("libraries.connectorSettingsOwnerOnly")}
+                        </p>
+                      ) : null}
                     </div>
                     {(library.connector_links?.length ?? 0) > 0 ? (
                       <div className="field">
@@ -6579,6 +7207,8 @@ export function LibrariesPage() {
                           id={`preferred-connector-${library.id}`}
                           className="settings-choice-input"
                           value={library.preferred_connector_connection_id ?? ""}
+                          disabled={!canEditLibraryConnectorSettings || isDeletingLibrary}
+                          aria-describedby={!canEditLibraryConnectorSettings ? `library-connector-owner-hint-${library.id}` : undefined}
                           onChange={(event) => void updatePreferredConnector(library, event.target.value ? Number(event.target.value) : null)}
                         >
                           <option value="">{t("connectors.choosePreferred")}</option>
@@ -6751,135 +7381,6 @@ export function LibrariesPage() {
             <TranscodingPresetsSettingsPanel searchFocus={focusedSettingsSearchTarget} />
           ) : null}
 
-          {activeSettingsPanelId === "resolutionCategories" ? (
-          <AsyncPanel
-            title={t("libraries.resolutionCategories.title")}
-            className="resolution-categories-async-panel"
-            titleAddon={
-              <TooltipTrigger
-                ariaLabel="Explain reduced default resolution thresholds"
-                content={RESOLUTION_CATEGORY_TOOLTIP}
-                preserveLineBreaks
-              >
-                ?
-              </TooltipTrigger>
-            }
-            collapseActions={
-              <>
-                <TooltipTrigger
-                  ariaLabel={t("libraries.resolutionCategories.restoreDefaults")}
-                  content={t("libraries.resolutionCategories.restoreDefaults")}
-                  className="secondary icon-only-button resolution-category-restore-button"
-                  disabled={
-                    !appSettingsLoaded ||
-                    isSavingResolutionCategories ||
-                    resolutionCategoryDefaultsChangeKind === "none"
-                  }
-                  pinOnClick={false}
-                  onClick={() => void restoreDefaultResolutionCategories()}
-                >
-                  <History aria-hidden="true" className="nav-icon" size={16} />
-                </TooltipTrigger>
-                <button
-                  type="button"
-                  className="secondary small settings-panel-header-action resolution-category-add"
-                  onClick={addResolutionCategoryDraft}
-                  disabled={!appSettingsLoaded || isSavingResolutionCategories}
-                >
-                  <Plus aria-hidden="true" className="nav-icon" size={15} />
-                  {t("libraries.resolutionCategories.addCategory")}
-                </button>
-              </>
-            }
-          >
-            <div className="settings-sidebar-stack">
-              <div className="resolution-category-table-shell">
-                <table className="resolution-category-table">
-                  <thead>
-                    <tr>
-                      <th>Label</th>
-                      <th>Min width</th>
-                      <th>Min height</th>
-                      <th><span className="sr-only">Actions</span></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {resolutionCategoryDrafts.map((category, index) => (
-                      <tr className={category.persisted ? undefined : "resolution-category-new-row"} key={category.id}>
-                        <td>
-                          <label className="sr-only" htmlFor={`resolution-category-label-${category.id}`}>Label</label>
-                          <input
-                            id={`resolution-category-label-${category.id}`}
-                            className="settings-choice-input"
-                            type="text"
-                            placeholder={category.persisted ? undefined : t("libraries.resolutionCategories.newCategory")}
-                            value={category.label}
-                            onChange={(event) => updateResolutionCategoryDraft(index, { label: event.target.value })}
-                            onBlur={() => void saveResolutionCategories()}
-                          />
-                        </td>
-                        <td>
-                          <label className="sr-only" htmlFor={`resolution-category-width-${category.id}`}>Min width</label>
-                          <input
-                            id={`resolution-category-width-${category.id}`}
-                            className="settings-choice-input"
-                            type="number"
-                            min={0}
-                            placeholder={category.persisted ? undefined : "0"}
-                            value={category.min_width}
-                            onChange={(event) =>
-                              updateResolutionCategoryDraft(index, { min_width: Number(event.target.value) })
-                            }
-                            onBlur={() => void saveResolutionCategories()}
-                          />
-                        </td>
-                        <td>
-                          <label className="sr-only" htmlFor={`resolution-category-height-${category.id}`}>Min height</label>
-                          <input
-                            id={`resolution-category-height-${category.id}`}
-                            className="settings-choice-input"
-                            type="number"
-                            min={0}
-                            placeholder={category.persisted ? undefined : "0"}
-                            value={category.min_height}
-                            onChange={(event) =>
-                              updateResolutionCategoryDraft(index, { min_height: Number(event.target.value) })
-                            }
-                            onBlur={() => void saveResolutionCategories()}
-                          />
-                        </td>
-                        <td>
-                          <button
-                            type="button"
-                            className="secondary icon-only-button resolution-category-action-button"
-                            aria-label={`Remove resolution category ${category.label || category.id}`}
-                            onClick={() => void removeResolutionCategoryDraft(index)}
-                            disabled={resolutionCategoryDrafts.length <= 1 || isSavingResolutionCategories}
-                          >
-                            <DeleteIcon aria-hidden="true" className="nav-icon" size={18} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {isSavingResolutionCategories ? <p className="field-hint">Saving resolution categories…</p> : null}
-              {resolutionCategoryChangeKind === "labels" ? (
-                <p className="field-hint">
-                  Label changes save automatically. Search and detail pills update immediately; quality scores stay as-is.
-                </p>
-              ) : null}
-              {resolutionCategoryChangeKind === "logic" ? (
-                <p className="field-hint">
-                  Threshold and category changes save automatically and queue quality-score recomputation for affected libraries.
-                </p>
-              ) : null}
-              {resolutionCategoriesStatus ? <div className="alert">{resolutionCategoriesStatus}</div> : null}
-            </div>
-          </AsyncPanel>
-          ) : null}
-
           {activeSettingsPanelId === "patternRecognition" ? (
           <AsyncPanel
             title={t("libraries.patternRecognition.title")}
@@ -6887,6 +7388,7 @@ export function LibrariesPage() {
               <TooltipTrigger
                 ariaLabel={t("libraries.patternRecognition.docsTooltipAria")}
                 content={`${t("libraries.patternRecognition.subtitle")}\n${t("libraries.patternRecognition.docsHint")}`}
+                className="settings-heading-tooltip"
                 preserveLineBreaks
               >
                 ?
@@ -6908,157 +7410,183 @@ export function LibrariesPage() {
           >
             <div className="settings-sidebar-stack">
               <div className="field">
-                <div className="distribution-copy">
-                  <div className="field-label-row">
-                    <strong>{t("libraries.patternRecognition.duplicateTitle")}</strong>
-                    <TooltipTrigger
-                      ariaLabel={t("libraries.patternRecognition.duplicateTooltipAria")}
-                      content={t("libraries.patternRecognition.duplicateHint")}
-                      preserveLineBreaks
-                    >
-                      ?
-                    </TooltipTrigger>
-                  </div>
-                </div>
-                <div className="inline-form-grid">
-                  <div className="field">
-                    <div className="field-label-row pattern-recognition-field-label-row">
-                      <label htmlFor="duplicate-duration-tolerance">
-                        {t("libraries.patternRecognition.durationTolerance")}
-                      </label>
-                      <TooltipTrigger
-                        ariaLabel={t("libraries.patternRecognition.durationToleranceTooltipAria")}
-                        content={t("libraries.patternRecognition.durationToleranceHint")}
-                        preserveLineBreaks
-                      >
-                        ?
-                      </TooltipTrigger>
-                    </div>
-                    <input
-                      id="duplicate-duration-tolerance"
-                      className="settings-choice-input"
-                      type="number"
-                      min={DUPLICATE_DURATION_TOLERANCE_MIN}
-                      max={DUPLICATE_DURATION_TOLERANCE_MAX}
-                      step={1}
-                      value={duplicateDurationToleranceInput}
-                      disabled={isSavingPatternRecognition}
-                      onChange={(event) => {
-                        setDuplicateDurationToleranceInput(event.currentTarget.value);
-                        setPatternRecognitionStatus(null);
-                      }}
-                      onBlur={() => void saveDuplicateDurationTolerance()}
-                    />
-                  </div>
-                </div>
-                <div className="ignore-pattern-sections">
-                  {renderPatternRecognitionList(
-                    "duplicate_filename_suffix_regexes",
-                    t("libraries.patternRecognition.filenameSuffixRegexes"),
-                    t("libraries.patternRecognition.filenameSuffixPlaceholder"),
+                <div className="ignore-pattern-section pattern-recognition-section">
+                  {renderPatternRecognitionSectionHeader(
+                    t("libraries.patternRecognition.duplicateTitle"),
+                    patternListValue(patternRecognitionInputs, "duplicate_filename_suffix_regexes").length,
+                    patternRecognitionSectionState.duplicate_matching,
+                    () => togglePatternRecognitionSection("duplicate_matching"),
                     {
+                      titleAddon: (
+                        <TooltipTrigger
+                          ariaLabel={t("libraries.patternRecognition.duplicateTooltipAria")}
+                          content={t("libraries.patternRecognition.duplicateHint")}
+                          preserveLineBreaks
+                        >
+                          ?
+                        </TooltipTrigger>
+                      ),
                       headerAction: renderPatternRecognitionRestoreAction(
                         t("libraries.patternRecognition.restoreDuplicateDefaults"),
                         isSavingPatternRecognition,
                         restoreDefaultDuplicateMatching,
                       ),
+                      showCount: false,
                     },
                   )}
-                </div>
-              </div>
-              <div className="app-settings-divider pattern-recognition-section-divider" aria-hidden="true" />
-              <div className="field">
-                <div className="distribution-copy">
-                  <div className="field-label-row">
-                    <strong>{t("libraries.patternRecognition.showSeasonTitle")}</strong>
-                    <TooltipTrigger
-                      ariaLabel={t("libraries.patternRecognition.showSeasonTooltipAria")}
-                      content={t("libraries.patternRecognition.showSeasonHint")}
-                      preserveLineBreaks
-                    >
-                      ?
-                    </TooltipTrigger>
-                  </div>
-                  {renderPatternRecognitionRestoreAction(
-                    t("libraries.patternRecognition.restoreShowSeasonDefaults"),
-                    isSavingPatternRecognition,
-                    restoreDefaultShowSeasonPatterns,
-                  )}
-                </div>
-                <div className="pattern-recognition-settings-grid">
-                  <div className="field pattern-recognition-mode-field">
-                    <label>
-                      <span>{t("libraries.patternRecognition.modeLabel")}</span>
-                      <select
-                        className="settings-choice-input"
-                        value={patternRecognitionInputs.show_season_patterns.recognition_mode}
-                        disabled={isSavingPatternRecognition}
-                        onChange={(event) =>
-                          void updateShowSeasonRecognitionMode(event.currentTarget.value as "folder_depth" | "regex")
-                        }
-                      >
-                        <option value="folder_depth">{t("libraries.patternRecognition.modeFolderDepth")}</option>
-                        <option value="regex">{t("libraries.patternRecognition.modeRegex")}</option>
-                      </select>
-                    </label>
-                  </div>
-                  {patternRecognitionInputs.show_season_patterns.recognition_mode === "folder_depth" ? (
-                    <>
-                      <div className="field">
-                        <label>
-                          <span>{t("libraries.patternRecognition.seriesFolderDepth")}</span>
-                          <select
-                            className="settings-choice-input"
-                            value={String(patternRecognitionInputs.show_season_patterns.series_folder_depth)}
-                            disabled={isSavingPatternRecognition}
-                            onChange={(event) =>
-                              void updateShowSeasonDepth("series_folder_depth", Number.parseInt(event.currentTarget.value, 10))
-                            }
+                  {patternRecognitionSectionState.duplicate_matching ? (
+                    <div className="ignore-pattern-section-body">
+                      <div className="pattern-recognition-duration-row">
+                        <div className="field-label-row pattern-recognition-field-label-row">
+                          <label htmlFor="duplicate-duration-tolerance">
+                            {t("libraries.patternRecognition.durationTolerance")}
+                          </label>
+                          <TooltipTrigger
+                            ariaLabel={t("libraries.patternRecognition.durationToleranceTooltipAria")}
+                            content={t("libraries.patternRecognition.durationToleranceHint")}
+                            preserveLineBreaks
                           >
-                            {Array.from({ length: 8 }, (_, index) => index + 1).map((depth) => (
-                              <option key={`series-depth-${depth}`} value={depth}>
-                                {depth}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
+                            ?
+                          </TooltipTrigger>
+                        </div>
+                        <input
+                          id="duplicate-duration-tolerance"
+                          className="settings-choice-input"
+                          type="number"
+                          min={DUPLICATE_DURATION_TOLERANCE_MIN}
+                          max={DUPLICATE_DURATION_TOLERANCE_MAX}
+                          step={1}
+                          value={duplicateDurationToleranceInput}
+                          disabled={isSavingPatternRecognition}
+                          onChange={(event) => {
+                            setDuplicateDurationToleranceInput(event.currentTarget.value);
+                            setPatternRecognitionStatus(null);
+                          }}
+                          onBlur={() => void saveDuplicateDurationTolerance()}
+                        />
                       </div>
-                      <div className="field">
-                        <label>
-                          <span>{t("libraries.patternRecognition.seasonFolderDepth")}</span>
-                          <select
-                            className="settings-choice-input"
-                            value={String(patternRecognitionInputs.show_season_patterns.season_folder_depth)}
-                            disabled={isSavingPatternRecognition}
-                            onChange={(event) =>
-                              void updateShowSeasonDepth("season_folder_depth", Number.parseInt(event.currentTarget.value, 10))
-                            }
-                          >
-                            {Array.from({ length: 8 }, (_, index) => index + 1).map((depth) => (
-                              <option key={`season-depth-${depth}`} value={depth}>
-                                {depth}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
+                      <div className="pattern-recognition-inline-list">
+                        <div className="pattern-recognition-inline-list-header">
+                          <span className="ignore-pattern-section-title">
+                            {t("libraries.patternRecognition.filenameSuffixRegexes")}
+                          </span>
+                          <span className="badge">
+                            {patternListValue(patternRecognitionInputs, "duplicate_filename_suffix_regexes").length}
+                          </span>
+                        </div>
+                        {renderPatternRecognitionListEntries(
+                          "duplicate_filename_suffix_regexes",
+                          t("libraries.patternRecognition.filenameSuffixPlaceholder"),
+                        )}
                       </div>
-                    </>
+                    </div>
                   ) : null}
                 </div>
-                {patternRecognitionInputs.show_season_patterns.recognition_mode === "regex" ? (
-                  <div className="ignore-pattern-sections">
-                    {renderPatternRecognitionList(
-                      "series_folder_regexes",
-                      t("libraries.patternRecognition.seriesFolderRegexes"),
-                      String.raw`^(?P<title>.+?)$`,
-                    )}
-                    {renderPatternRecognitionList(
-                      "season_folder_regexes",
-                      t("libraries.patternRecognition.seasonFolderRegexes"),
-                      String.raw`^(?:Season|Staffel)\s*(?P<season>\d{1,3})(?:\s+\([^)]*\))?(?:\s+\[[^\]]+\])*$`,
-                    )}
-                  </div>
-                ) : null}
+              </div>
+              <div className="field">
+                <div className="ignore-pattern-section pattern-recognition-section">
+                  {renderPatternRecognitionSectionHeader(
+                    t("libraries.patternRecognition.showSeasonTitle"),
+                    0,
+                    patternRecognitionSectionState.show_season_settings,
+                    () => togglePatternRecognitionSection("show_season_settings"),
+                    {
+                      titleAddon: (
+                        <TooltipTrigger
+                          ariaLabel={t("libraries.patternRecognition.showSeasonTooltipAria")}
+                          content={t("libraries.patternRecognition.showSeasonHint")}
+                          preserveLineBreaks
+                        >
+                          ?
+                        </TooltipTrigger>
+                      ),
+                      headerAction: renderPatternRecognitionRestoreAction(
+                        t("libraries.patternRecognition.restoreShowSeasonDefaults"),
+                        isSavingPatternRecognition,
+                        restoreDefaultShowSeasonPatterns,
+                      ),
+                      showCount: false,
+                    },
+                  )}
+                  {patternRecognitionSectionState.show_season_settings ? (
+                    <div className="ignore-pattern-section-body">
+                      <div className="pattern-recognition-settings-grid">
+                        <div className="field pattern-recognition-mode-field">
+                          <label>
+                            <span>{t("libraries.patternRecognition.modeLabel")}</span>
+                            <select
+                              className="settings-choice-input"
+                              value={patternRecognitionInputs.show_season_patterns.recognition_mode}
+                              disabled={isSavingPatternRecognition}
+                              onChange={(event) =>
+                                void updateShowSeasonRecognitionMode(event.currentTarget.value as "folder_depth" | "regex")
+                              }
+                            >
+                              <option value="folder_depth">{t("libraries.patternRecognition.modeFolderDepth")}</option>
+                              <option value="regex">{t("libraries.patternRecognition.modeRegex")}</option>
+                            </select>
+                          </label>
+                        </div>
+                        {patternRecognitionInputs.show_season_patterns.recognition_mode === "folder_depth" ? (
+                          <>
+                            <div className="field">
+                              <label>
+                                <span>{t("libraries.patternRecognition.seriesFolderDepth")}</span>
+                                <select
+                                  className="settings-choice-input"
+                                  value={String(patternRecognitionInputs.show_season_patterns.series_folder_depth)}
+                                  disabled={isSavingPatternRecognition}
+                                  onChange={(event) =>
+                                    void updateShowSeasonDepth("series_folder_depth", Number.parseInt(event.currentTarget.value, 10))
+                                  }
+                                >
+                                  {Array.from({ length: 8 }, (_, index) => index + 1).map((depth) => (
+                                    <option key={`series-depth-${depth}`} value={depth}>
+                                      {depth}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
+                            <div className="field">
+                              <label>
+                                <span>{t("libraries.patternRecognition.seasonFolderDepth")}</span>
+                                <select
+                                  className="settings-choice-input"
+                                  value={String(patternRecognitionInputs.show_season_patterns.season_folder_depth)}
+                                  disabled={isSavingPatternRecognition}
+                                  onChange={(event) =>
+                                    void updateShowSeasonDepth("season_folder_depth", Number.parseInt(event.currentTarget.value, 10))
+                                  }
+                                >
+                                  {Array.from({ length: 8 }, (_, index) => index + 1).map((depth) => (
+                                    <option key={`season-depth-${depth}`} value={depth}>
+                                      {depth}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
+                          </>
+                        ) : null}
+                      </div>
+                      {patternRecognitionInputs.show_season_patterns.recognition_mode === "regex" ? (
+                        <div className="ignore-pattern-sections">
+                          {renderPatternRecognitionList(
+                            "series_folder_regexes",
+                            t("libraries.patternRecognition.seriesFolderRegexes"),
+                            String.raw`^(?P<title>.+?)$`,
+                          )}
+                          {renderPatternRecognitionList(
+                            "season_folder_regexes",
+                            t("libraries.patternRecognition.seasonFolderRegexes"),
+                            String.raw`^(?:Season|Staffel)\s*(?P<season>\d{1,3})(?:\s+\([^)]*\))?(?:\s+\[[^\]]+\])*$`,
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
               </div>
 
               {renderPatternRecognitionList(
@@ -7070,6 +7598,7 @@ export function LibrariesPage() {
                     <TooltipTrigger
                       ariaLabel={t("libraries.patternRecognition.bonusTooltipAria")}
                       content={t("libraries.patternRecognition.bonusHint")}
+                      className="settings-heading-tooltip"
                       preserveLineBreaks
                     >
                       ?
@@ -7092,6 +7621,7 @@ export function LibrariesPage() {
                     <TooltipTrigger
                       ariaLabel={t("libraries.ignorePatternsTooltipAria")}
                       content={t("libraries.ignorePatternsTooltip")}
+                      className="settings-heading-tooltip"
                       preserveLineBreaks
                     >
                       ?
@@ -7114,16 +7644,19 @@ export function LibrariesPage() {
           </AsyncPanel>
           ) : null}
 
-          {activeSettingsPanelId === "historyRetention" ? (
-          <AsyncPanel
+          {activeSettingsPanelId === "logs" ? (
+            <AsyncPanel title={t("logs.title")}>
+            <div id="settings-panel-logs" className="settings-sidebar-stack" tabIndex={-1}>
+              {(!auth.identity || auth.has("settings.app.view")) ? (<>
+          <LogsSection key="historyRetention" id="settings-panel-historyRetention" defaultOpen={initialLogsSection.current === "history-retention" || initialLogsSection.current === "historyRetention"}
             title={t("libraries.historyRetention.title")}
-            collapseActions={
+            actions={canReconstructHistory ? (
               <div className="history-retention-title-actions">
                 <button
                   type="button"
                   className="secondary small settings-panel-header-action history-retention-reconstruct-button"
                   onClick={() => void reconstructHistory()}
-                  disabled={!appSettingsLoaded || isHistoryReconstructionActive || hasActiveJobs}
+                  disabled={!canReconstructHistory || !appSettingsLoaded || isHistoryReconstructionActive || hasReconstructionScanConflict}
                 >
                   {isHistoryReconstructionActive
                     ? t("libraries.historyRetention.reconstructing")
@@ -7135,13 +7668,26 @@ export function LibrariesPage() {
                   preserveLineBreaks
                 />
               </div>
-            }
+            ) : null}
           >
             <div className="settings-sidebar-stack history-retention-panel-content">
+              {!canEditAppSettings ? <p className="muted">{t("libraries.historyRetention.editPermissionRequired")}</p> : null}
+              {historyReconstructionStatusError ? <div className="alert" role="alert">
+                {t("libraries.historyRetention.statusLoadFailed")}
+                <button type="button" className="secondary small" disabled={isRetryingHistoryReconstructionStatus}
+                  onClick={() => void retryHistoryReconstructionStatus()}>
+                  {isRetryingHistoryReconstructionStatus ? t("libraries.historyRetention.retryingStatus") : t("libraries.historyRetention.retryStatus")}
+                </button>
+              </div> : null}
+              {lastHistoryReconstructionStatusUpdate !== null ? <p className="field-hint">
+                {t("libraries.historyRetention.lastStatusUpdate", {
+                  time: new Date(lastHistoryReconstructionStatusUpdate).toLocaleString(),
+                })}
+              </p> : null}
               {isLoadingHistoryStorage ? <p className="field-hint">{t("libraries.historyRetention.loading")}</p> : null}
               {historyStorageError ? <div className="alert">{historyStorageError}</div> : null}
               <div className="history-retention-tables">
-                <div className="settings-table-shell history-retention-table-shell">
+                {canEditAppSettings ? <div className="settings-table-shell history-retention-table-shell">
                   <table className="settings-data-table history-retention-table">
                     <thead>
                       <tr>
@@ -7173,6 +7719,7 @@ export function LibrariesPage() {
                       </tr>
                     </thead>
                     <tbody>
+                      <NotificationRetentionControl />
                       {HISTORY_RETENTION_BUCKETS.map((bucket) => {
                         const bucketTitle = historyRetentionBucketTitle(bucket);
                         return (
@@ -7187,7 +7734,7 @@ export function LibrariesPage() {
                                 min="0"
                                 inputMode="numeric"
                                 value={historyRetentionInputs[bucket].days}
-                                disabled={isSavingHistoryRetention || !appSettingsLoaded}
+                                disabled={!canEditAppSettings || isSavingHistoryRetention || !appSettingsLoaded}
                                 onChange={(event) => updateHistoryRetentionInput(bucket, "days", event.target.value)}
                                 onBlur={() => void saveHistoryRetention(bucket)}
                               />
@@ -7202,7 +7749,7 @@ export function LibrariesPage() {
                                 step="0.1"
                                 inputMode="decimal"
                                 value={historyRetentionInputs[bucket].storage_limit_gb}
-                                disabled={isSavingHistoryRetention || !appSettingsLoaded}
+                                disabled={!canEditAppSettings || isSavingHistoryRetention || !appSettingsLoaded}
                                 onChange={(event) =>
                                   updateHistoryRetentionInput(bucket, "storage_limit_gb", event.target.value)
                                 }
@@ -7214,7 +7761,7 @@ export function LibrariesPage() {
                       })}
                     </tbody>
                   </table>
-                </div>
+                </div> : null}
                 <p className="field-hint">{t("libraries.historyRetention.scopeNote")}</p>
                 <div className="settings-table-shell history-retention-table-shell">
                   <table className="settings-data-table history-retention-table">
@@ -7244,7 +7791,6 @@ export function LibrariesPage() {
                   </table>
                 </div>
               </div>
-              <TranscodeHistorySettingsPanel libraries={libraries} />
               {historyReconstruction && isHistoryReconstructionActive ? (
                 <div className="history-reconstruction-progress" role="status" aria-live="polite">
                   <div className="distribution-copy">
@@ -7293,23 +7839,16 @@ export function LibrariesPage() {
                   })}
                 </p>
               ) : null}
-              {historyRetentionStatus ? (
-                <div className={`alert${historyRetentionStatusTone === "success" ? " success" : ""}`}>
-                  {historyRetentionStatus}
-                </div>
-              ) : null}
             </div>
-          </AsyncPanel>
-          ) : null}
-
-          {activeSettingsPanelId === "recentScanLogs" ? (
-          <AsyncPanel
+          </LogsSection>
+              </>) : null}
+              {(!auth.identity || hasLibraryPermission(auth.identity, "library.read")) ? (<>
+          <LogsSection key="recentScanLogs" id="settings-panel-recentScanLogs" defaultOpen
             title={t("scanLogs.title")}
-            subtitle={t("scanLogs.subtitle")}
             loading={isLoadingRecentScanJobs}
             error={recentScanJobsError}
           >
-            {recentScanJobs.length === 0 ? (
+            {recentScanJobs.length === 0 && !hasMoreRecentScanJobs ? (
               <div className="notice">{t("scanLogs.empty")}</div>
             ) : (
               <>
@@ -7319,33 +7858,52 @@ export function LibrariesPage() {
                       const expanded = Boolean(expandedScanJobIds[job.id]);
                       return (
                         <div className="media-card scan-log-card" key={job.id}>
-                          <button
-                            type="button"
-                            className="scan-log-summary"
-                            aria-expanded={expanded}
-                            onClick={() => void toggleScanJobExpansion(job.id)}
-                          >
-                            <div className="scan-log-summary-head">
-                              <div className="scan-log-summary-copy">
-                                <strong>{job.library_name ?? t("scanLogs.unknownLibrary")}</strong>
-                                <span>{scanLogTitle(job)}</span>
+                          <div className="scan-log-card-header">
+                            <button
+                              type="button"
+                              className="scan-log-summary"
+                              aria-expanded={expanded}
+                              onClick={() => void toggleScanJobExpansion(job.id)}
+                            >
+                              <div className="scan-log-summary-head">
+                                <div className="scan-log-summary-copy">
+                                  <strong>{job.library_name ?? t("scanLogs.unknownLibrary")}</strong>
+                                  <span>{scanLogTitle(job)}</span>
+                                </div>
+                                <div className="meta-tags">
+                                  <span className={`badge scan-log-outcome badge-${job.outcome}`}>
+                                    {formatOutcome(t, job.outcome)}
+                                  </span>
+                                  <span className="badge">{formatTriggerSource(t, job.trigger_source)}</span>
+                                  {job.origin?.name ? <span className="badge">{job.origin.name}</span> : null}
+                                  {job.job_type === "full" || job.job_type === "quality_recompute" ? (
+                                    <span className="badge">{formatScanJobType(t, job.job_type)}</span>
+                                  ) : null}
+                                  {expanded ? (
+                                    <ChevronDown aria-hidden="true" className="nav-icon" />
+                                  ) : (
+                                    <ChevronRight aria-hidden="true" className="nav-icon" />
+                                  )}
+                                </div>
                               </div>
-                              <div className="meta-tags">
-                                <span className={`badge scan-log-outcome badge-${job.outcome}`}>
-                                  {formatOutcome(t, job.outcome)}
-                                </span>
-                                <span className="badge">{formatTriggerSource(t, job.trigger_source)}</span>
-                                {job.job_type === "full" ? (
-                                  <span className="badge">{formatScanJobType(t, job.job_type)}</span>
-                                ) : null}
-                                {expanded ? (
-                                  <ChevronDown aria-hidden="true" className="nav-icon" />
-                                ) : (
-                                  <ChevronRight aria-hidden="true" className="nav-icon" />
-                                )}
-                              </div>
-                            </div>
-                          </button>
+                            </button>
+                            {job.finished_at && (job.job_type === "full" || job.job_type === "incremental")
+                              && (!auth.identity || auth.has("library.edit", job.library_id)) ? (
+                              <button
+                                type="button"
+                                className="scan-log-delete-button icon-only-button"
+                                aria-label={t("scanLogs.deleteAction")}
+                                title={t("scanLogs.deleteAction")}
+                                onClick={(event) => {
+                                  deleteScanTriggerRef.current = event.currentTarget;
+                                  setDeleteScanError(false);
+                                  setScanPendingDeletion(job);
+                                }}
+                              >
+                                <Trash2 className="nav-icon" aria-hidden="true" />
+                              </button>
+                            ) : null}
+                          </div>
                           {expanded ? renderScanJobDetail(job) : null}
                         </div>
                       );
@@ -7366,9 +7924,26 @@ export function LibrariesPage() {
                 </div>
               </>
             )}
-          </AsyncPanel>
-          ) : null}
+          </LogsSection>
+              </>) : null}
+              {(!auth.identity || hasLibraryPermission(auth.identity, "transcode.view")) ? (
+                <LogsSection key="transcodeHistory" id="settings-panel-transcodeHistory" title={t("transcoding.globalHistory")} defaultOpen={initialLogsSection.current === "transcode-history"}>
+                  <TranscodeHistorySettingsPanel libraries={libraries} showHeading={false} />
+                </LogsSection>
+              ) : null}
+              {auth.identity?.owner && releaseVisibility.automationRules ? (
+                <LogsSection key={`automationHistory-${searchParams.get("automation-run") ?? ""}`} id="settings-panel-automationHistory"
+                  title={t("transcoding.automation.historyTitle")} defaultOpen={searchParams.has("automation-run")}>
+                  <TranscodeAutomationHistory libraries={libraries} requestedRunId={Number(searchParams.get("automation-run")) || 0} />
+                </LogsSection>
+              ) : null}
+              <LogsSection key="notificationHistory" id="settings-panel-notificationHistory" title={t("logs.notifications")} defaultOpen={initialLogsSection.current === "notification-history"}>
+                <NotificationHistoryPanel />
+              </LogsSection>
 
+            </div>
+            </AsyncPanel>
+          ) : null}
 
 
           {activeSettingsPanelId === "appSettings" ? (
@@ -7376,6 +7951,7 @@ export function LibrariesPage() {
             title={t("libraries.appSettings")}
           >
             <div className="settings-sidebar-stack">
+              <SettingsSection id="app-settings-appearance" title={t("settingsSections.appearance")} defaultOpen>
               <div className="app-settings-performance-grid">
                 <div className="field">
                   <label htmlFor="app-language">{t("libraries.language")}</label>
@@ -7406,9 +7982,10 @@ export function LibrariesPage() {
                   </select>
                 </div>
               </div>
-              <div className="app-settings-divider" aria-hidden="true" />
-              <div className="app-settings-section">
-                <p className="app-settings-section-title">{t("libraries.scanSettingsTitle")}</p>
+              </SettingsSection>
+              <NotificationSettingsPanel />
+              {canViewGlobalAppSettings ? (<>
+              <SettingsSection id="app-settings-scans" title={t("libraries.scanSettingsTitle")} defaultOpen>
                 <div className="app-settings-performance-grid">
                   <div className="field">
                     <div className="field-label-row">
@@ -7425,7 +8002,7 @@ export function LibrariesPage() {
                       id="scan-worker-count"
                       className="settings-choice-input"
                       value={scanWorkerCountInput}
-                      disabled={isSavingScanPerformance || !appSettingsLoaded}
+                      disabled={!canEditAppSettings || isSavingScanPerformance || !appSettingsLoaded}
                       onChange={(event) => {
                         updateScanWorkerCountInput(event.target.value);
                         void saveScanPerformance(event.target.value, parallelScanJobsInputRef.current);
@@ -7453,7 +8030,7 @@ export function LibrariesPage() {
                       id="parallel-scan-jobs"
                       className="settings-choice-input"
                       value={parallelScanJobsInput}
-                      disabled={isSavingScanPerformance || !appSettingsLoaded}
+                      disabled={!canEditAppSettings || isSavingScanPerformance || !appSettingsLoaded}
                       onChange={(event) => {
                         updateParallelScanJobsInput(event.target.value);
                         void saveScanPerformance(scanWorkerCountInputRef.current, event.target.value);
@@ -7467,10 +8044,8 @@ export function LibrariesPage() {
                     </select>
                   </div>
                 </div>
-              </div>
-              <div className="app-settings-divider" aria-hidden="true" />
-              <div className="app-settings-section">
-                <p className="app-settings-section-title">{t("libraries.plotsChartsTitle")}</p>
+              </SettingsSection>
+              <SettingsSection id="app-settings-charts" title={t("libraries.plotsChartsTitle")} defaultOpen>
                 <div className="app-settings-performance-grid">
                   <div className="field">
                     <div className="field-label-row">
@@ -7487,7 +8062,7 @@ export function LibrariesPage() {
                       id="comparison-scatter-point-limit"
                       className="settings-choice-input"
                       value={comparisonScatterPointLimitInput}
-                      disabled={isSavingScanPerformance || !appSettingsLoaded}
+                      disabled={!canEditAppSettings || isSavingScanPerformance || !appSettingsLoaded}
                       onChange={(event) => {
                         updateComparisonScatterPointLimitInput(event.target.value);
                         void saveScanPerformance(
@@ -7505,11 +8080,9 @@ export function LibrariesPage() {
                     </select>
                   </div>
                 </div>
-              </div>
+              </SettingsSection>
               {scanPerformanceStatus ? <div className="alert">{scanPerformanceStatus}</div> : null}
-              <div className="app-settings-divider" aria-hidden="true" />
-              <div className="app-settings-section">
-                <p className="app-settings-section-title">{t("libraries.featureFlagsTitle")}</p>
+              <SettingsSection id="app-settings-features" title={t("libraries.featureFlagsTitle")} defaultOpen>
                 <div className="app-settings-flag-list">
                   <div className="app-settings-flag-row">
                     <label className="app-settings-flag-toggle" htmlFor="hide-automatic-update-reminders">
@@ -7517,7 +8090,7 @@ export function LibrariesPage() {
                         id="hide-automatic-update-reminders"
                         type="checkbox"
                         checked={hideAutomaticUpdateReminders}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleHideAutomaticUpdateReminders(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.hideAutomaticUpdateReminders")}</span>
@@ -7536,7 +8109,7 @@ export function LibrariesPage() {
                         id="show-analyzed-files-csv-export"
                         type="checkbox"
                         checked={showAnalyzedFilesCsvExport}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleAnalyzedFilesCsvExport(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.showAnalyzedFilesCsvExport")}</span>
@@ -7555,7 +8128,7 @@ export function LibrariesPage() {
                         id="show-full-width-app-shell"
                         type="checkbox"
                         checked={showFullWidthAppShell}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleFullWidthAppShell(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.showFullWidthAppShell")}</span>
@@ -7574,7 +8147,7 @@ export function LibrariesPage() {
                         id="show-music-quality-score"
                         type="checkbox"
                         checked={showMusicQualityScore}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleShowMusicQualityScore(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.showMusicQualityScore")}</span>
@@ -7593,7 +8166,7 @@ export function LibrariesPage() {
                         id="unlimited-panel-size"
                         type="checkbox"
                         checked={unlimitedPanelSize}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleUnlimitedPanelSize(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.unlimitedPanelSize")}</span>
@@ -7612,7 +8185,7 @@ export function LibrariesPage() {
                         id="in-depth-dolby-vision-profiles"
                         type="checkbox"
                         checked={inDepthDolbyVisionProfiles}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) => void toggleInDepthDolbyVisionProfiles(event.target.checked)}
                       />
                       <span>{t("libraries.featureFlags.inDepthDolbyVisionProfiles")}</span>
@@ -7634,7 +8207,7 @@ export function LibrariesPage() {
                         id="show-all-playbacks-when-unstacked"
                         type="checkbox"
                         checked={showAllPlaybacksWhenUnstacked}
-                        disabled={isSavingFeatureFlags || !appSettingsLoaded}
+                        disabled={!canEditAppSettings || isSavingFeatureFlags || !appSettingsLoaded}
                         onChange={(event) =>
                           void toggleShowAllPlaybacksWhenUnstacked(event.target.checked)}
                       />
@@ -7653,8 +8226,9 @@ export function LibrariesPage() {
                     </TooltipTrigger>
                   </div>
                 </div>
-              </div>
               {featureFlagsStatus ? <div className="alert">{featureFlagsStatus}</div> : null}
+              </SettingsSection>
+              </>) : null}
             </div>
           </AsyncPanel>
           ) : null}
@@ -7720,6 +8294,34 @@ export function LibrariesPage() {
             {renderLibraryPathDialogForm("library-path-dialog")}
           </section>
         </div>
+      ) : null}
+      {scanPendingDeletion ? (
+        <dialog
+          ref={deleteScanDialogRef}
+          className="settings-create-library-dialog scan-log-delete-dialog"
+          aria-labelledby="scan-log-delete-title"
+          aria-describedby="scan-log-delete-description"
+          onCancel={(event) => {
+            event.preventDefault();
+            cancelDeleteScan();
+          }}
+        >
+          <h2 id="scan-log-delete-title">{t("scanLogs.deleteTitle")}</h2>
+          <div className="scan-log-summary-copy">
+            <strong>{scanPendingDeletion.library_name ?? t("scanLogs.unknownLibrary")}</strong>
+            <span>{scanLogTitle(scanPendingDeletion)}</span>
+          </div>
+          <p id="scan-log-delete-description">{t("scanLogs.deleteDescription")}</p>
+          {deleteScanError ? <p className="alert" role="alert">{t("scanLogs.deleteError")}</p> : null}
+          <div className="settings-delete-library-actions">
+            <button type="button" className="secondary" disabled={isDeletingScan} onClick={cancelDeleteScan}>
+              {t("common.cancel")}
+            </button>
+            <button type="button" className="settings-delete-library-confirm-button" disabled={isDeletingScan} onClick={() => void confirmDeleteScan()}>
+              {t("scanLogs.deleteAction")}
+            </button>
+          </div>
+        </dialog>
       ) : null}
       {libraryPendingDeletion ? (
         <div className="settings-create-library-backdrop" role="presentation" onMouseDown={closeDeleteLibraryDialog}>

@@ -8,7 +8,10 @@ import { AppDataProvider } from "../lib/app-data";
 import { api, type AppSettings, type LibrarySummary } from "../lib/api";
 import { ScanJobsProvider } from "../lib/scan-jobs";
 import { AppShell } from "./AppShell";
+import * as notifications from "../lib/notifications";
+import * as authModule from "../lib/auth";
 
+const notify = vi.fn();
 const appVersionMock = vi.hoisted(() => ({ value: "0.8.3" }));
 
 vi.mock("../lib/app-version", () => ({
@@ -75,6 +78,8 @@ function renderShell(initialEntries = ["/"]) {
 }
 
 beforeEach(() => {
+  notify.mockReset();
+  vi.spyOn(notifications, "useOptionalNotifications").mockReturnValue({ notify } as unknown as ReturnType<typeof notifications.useOptionalNotifications>);
   appVersionMock.value = "0.8.3";
   window.localStorage.clear();
   vi.spyOn(api, "appSettings").mockResolvedValue(createAppSettings());
@@ -444,9 +449,7 @@ describe("AppShell", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Stop this scan" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Stop was requested, but the database is still busy. Try again shortly.",
-    );
+    await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ type: "error" })));
     expect(screen.getByText("Movies")).toBeInTheDocument();
   });
 
@@ -622,6 +625,22 @@ describe("AppShell", () => {
     expect(await screen.findByRole("dialog", { name: "Release history" })).toBeInTheDocument();
     await waitFor(() => expect(markReminder).toHaveBeenCalledWith("0.9.0"));
     expect(window.localStorage.getItem("medialyze-update-reminder-v1")).toBeNull();
+  });
+
+  it("lets Guests close release notes without changing global settings", async () => {
+    vi.spyOn(authModule, "useAuth").mockReturnValue({
+      identity: { id: "guest", kind: "guest", username: "", owner: false, revision: 1, must_change_password: false, policy: authModule.emptyPolicy() },
+      status: null, refresh: vi.fn(), logout: vi.fn(), has: () => false,
+    });
+    const update = vi.spyOn(api, "updateAppSettings");
+    renderShell();
+    expect(await screen.findByRole("dialog", { name: "Release history" })).toBeInTheDocument();
+    await waitFor(() => expect(api.appSettings).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "Help the dev" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close release notes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Release history" })).not.toBeInTheDocument());
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Account menu for Guest" })).toBeInTheDocument();
   });
 
   it("applies the full-width shell class when the feature flag is enabled", async () => {

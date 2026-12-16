@@ -19,7 +19,7 @@ from backend.app.db.base import Base
 from backend.app.db.session import create_engine_for_settings
 from watchdog.events import FileModifiedEvent
 
-from backend.app.models.entities import JobStatus, Library, LibraryType, MediaFile, ScanJob, ScanMode, ScanStatus, ScanTriggerSource
+from backend.app.models.entities import JobStatus, Library, LibraryType, MediaFile, ScanJob, ScanMode, ScanStatus, ScanTriggerSource, TranscodePreset, TranscodeRule
 from backend.app.services import runtime as runtime_module
 from backend.app.schemas.app_settings import AppSettingsUpdate
 from backend.app.services.app_settings import update_app_settings
@@ -64,6 +64,37 @@ def test_runtime_scheduler_uses_configured_tz_environment(monkeypatch) -> None:
     assert getattr(runtime.scheduler.timezone, "key", None) == "Europe/Berlin"
 
 
+def test_transcode_automation_schedule_can_be_enabled_and_removed(monkeypatch) -> None:
+    factory = _session_factory()
+    monkeypatch.setattr(runtime_module, "SessionLocal", factory)
+    runtime = runtime_module.ScanRuntimeManager(Settings())
+    requests = []
+    monkeypatch.setattr(runtime, "request_transcode_automation", lambda scope, *, trigger: requests.append(trigger))
+    job_id = "transcode-automation-interval"
+
+    with factory() as db:
+        update_app_settings(db, AppSettingsUpdate(transcoding={
+            "automation_trigger": "interval", "automation_interval_minutes": 15,
+        }), runtime.settings)
+        preset = TranscodePreset(name="Scheduled preset", definition={})
+        db.add(preset)
+        db.flush()
+        db.add(TranscodeRule(name="Scheduled rule", enabled=True, profile_id=preset.id))
+        db.commit()
+
+    runtime.refresh_transcode_automation_schedule()
+    assert runtime.scheduler.get_job(job_id).trigger.interval.total_seconds() == 900
+    runtime._run_scheduled_transcode_automation()
+    assert requests == ["scheduled"]
+
+    with factory() as db:
+        update_app_settings(db, AppSettingsUpdate(transcoding={"automation_trigger": "manual"}), runtime.settings)
+    runtime.refresh_transcode_automation_schedule()
+    assert runtime.scheduler.get_job(job_id) is None
+    runtime._run_scheduled_transcode_automation()
+    assert requests == ["scheduled"]
+
+
 def test_federation_listener_reports_port_conflict() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
         blocker.bind(("0.0.0.0", 0))
@@ -99,8 +130,8 @@ def test_federation_listener_starts_on_distinct_port() -> None:
             "error": None,
         }
         response = httpx.get(f"http://127.0.0.1:{port}/openapi.json", timeout=5, trust_env=False)
-        assert response.status_code == 200
-        assert response.json()["info"]["title"] == "MediaLyze Transcode Federation Protocol"
+        # The machine listener does not publish framework documentation.
+        assert response.status_code == 404
         assert httpx.get(
             f"http://127.0.0.1:{port}/missing", timeout=5, trust_env=False,
         ).status_code == 404
@@ -480,7 +511,7 @@ def test_refresh_worker_settings_uses_persisted_parallel_scan_limit(monkeypatch,
 
     assert refreshed is True
     assert runtime.executor_max_workers == 6
-    assert created_worker_counts == [2, 2, 1, 6]
+    assert created_worker_counts == [2, 1, 2, 1, 6]
     assert runtime.connector_executor_max_workers == 2
     assert shutdown_calls == [(2, False, False)]
 
@@ -938,3 +969,27 @@ def test_sync_library_skips_watch_observer_for_desktop_network_paths(monkeypatch
     runtime.sync_library(library_id)
 
     assert runtime.watch_observers == {}
+
+
+def test_history_retention_defers_without_blocking_maintenance_and_retries():
+    runtime = runtime_module.ScanRuntimeManager(Settings())
+    submitted = []
+    class ExecutorStub:
+        def submit(self, fn, *args):
+            submitted.append((fn, args))
+
+    runtime.maintenance_executor.shutdown(wait=False)
+    runtime.maintenance_executor = ExecutorStub()
+    runtime.started = True
+    runtime.history_maintenance_lock.acquire()
+    result = runtime.run_history_retention()
+    assert result.compaction_deferred
+    assert runtime.history_retention_deferred
+    assert submitted == []
+    runtime._release_history_maintenance()
+    assert not runtime.history_retention_deferred
+    assert submitted == [(runtime.run_history_retention, ())]
+    runtime.started = False
+    runtime.executor.shutdown(wait=False)
+    runtime.history_executor.shutdown(wait=False)
+    runtime.connector_executor.shutdown(wait=False)
